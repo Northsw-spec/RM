@@ -23,8 +23,10 @@ def destroy_test_root(root):
 
 @unittest.skipUnless(tk is not None and os.environ.get("DISPLAY"), "Grafisk X11-miljö saknas")
 class GuiTests(unittest.TestCase):
-    def test_graphical_diagnosis_scan_confirmation_and_erase(self):
-        with simulated_phone(shutil.which("fastboot")) as (shim, storage):
+    def test_graphical_locked_phone_diagnosis_confirmation_and_erase(self):
+        with simulated_phone(
+            shutil.which("fastboot"), locked=True, allow_locked_erase=True
+        ) as (shim, storage):
             root = tk.Tk()
             errors = []
             phase = 0
@@ -95,6 +97,7 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(errors, [])
             self.assertEqual(phase, 4)
             confirm.assert_called_once()
+            self.assertIn("låst", confirm.call_args.args[1])
             self.assertEqual((storage / "erases.log").read_text().splitlines(), ["userdata", "metadata"])
             self.assertEqual((storage / "boot.img").read_bytes(), b"\x03" * 4096)
 

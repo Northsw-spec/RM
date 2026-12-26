@@ -45,9 +45,10 @@ class CommandTimeout(AppError):
 class DeviceInfo:
     serial: str
     product: str
-    sizes: tuple[tuple[str, int], ...]
+    sizes: tuple[tuple[str, int | None], ...]
     warnings: tuple[str, ...]
     mode: str = "okänt"
+    lock_state: str = "okänt"
 
 
 @dataclass
@@ -292,11 +293,18 @@ class Fastboot:
 
         warnings = []
         unlocked = self.getvar(serial, "unlocked", optional=True, cache=cache)
+        lock_state = "okänt"
         if unlocked is None:
             warnings.append("Bootloaderns låsstatus kunde inte läsas. Telefonen kan neka radering.")
         elif unlocked.lower() in ("no", "false", "0"):
-            raise AppError("Bootloadern rapporterar att den är låst. Radering avbryts.")
-        elif unlocked.lower() not in ("yes", "true", "1"):
+            lock_state = "låst"
+            warnings.append(
+                "Bootloadern är låst. RM kan begära radering efter bekräftelse, "
+                "men telefonen kan neka kommandot."
+            )
+        elif unlocked.lower() in ("yes", "true", "1"):
+            lock_state = "upplåst"
+        else:
             raise AppError("Bootloaderns låsstatus har ett okänt värde.")
 
         snapshot = self.getvar(serial, "snapshot-update-status", optional=True, cache=cache)
@@ -325,7 +333,16 @@ class Fastboot:
                     f"{name} är en logisk partition. Starta fastbootd manuellt om telefonen "
                     f"stöder det och kontrollera sedan telefonen igen.\n{self.mode_command(serial, 'fastboot')}"
                 )
-            raw_size = self.getvar(serial, f"partition-size:{name}", cache=cache)
+            raw_size = self.getvar(
+                serial, f"partition-size:{name}", optional=lock_state == "låst", cache=cache
+            )
+            if raw_size is None:
+                warnings.append(
+                    f"Telefonen visar inte storleken för {name}. "
+                    "Fastboot får avgöra om partitionen kan raderas."
+                )
+                sizes.append((name, None))
+                continue
             try:
                 size = int(raw_size, 16 if raw_size.lower().startswith("0x") else 10)
             except (TypeError, ValueError) as exc:
@@ -333,7 +350,7 @@ class Fastboot:
             if size <= 0:
                 raise AppError(f"Partitionen {name} kunde inte verifieras.")
             sizes.append((name, size))
-        return DeviceInfo(serial, product, tuple(sizes), tuple(warnings), mode)
+        return DeviceInfo(serial, product, tuple(sizes), tuple(warnings), mode, lock_state)
 
     @staticmethod
     def check_device(expected: DeviceInfo, current: DeviceInfo, allow_mode_change=False) -> None:
@@ -341,6 +358,7 @@ class Fastboot:
         if (
             current.serial != expected.serial
             or current.product != expected.product
+            or current.lock_state != expected.lock_state
             or any(expected_sizes.get(name) != size for name, size in current.sizes)
             or (not allow_mode_change and (
                 current.mode != expected.mode
@@ -451,18 +469,28 @@ class Fastboot:
                     notify(f"Telefonen svarade tillfälligt upptagen. Nytt försök med {name}.")
                     time.sleep(RETRY_DELAYS[attempt])
                     continue
+                hint = (
+                    "Telefonen rapporterar låst bootloader. RM kan inte tvinga telefonen "
+                    "att godkänna raderingen."
+                    if current.lock_state == "låst"
+                    else self.recovery_hint(current.mode, expected.serial)
+                )
                 raise AppError(
                     f"Raderingen av {name} kunde inte bekräftas. "
                     f"Tidigare bekräftat raderade partitioner: {done}. "
                     f"{name} kan ha påverkats. Kontrollera telefonen innan nytt försök. "
-                    f"{self.error_detail(output)}\n{self.recovery_hint(current.mode, expected.serial)}"
+                    f"{self.error_detail(output)}\n{hint}"
                 )
 
 
 def describe(info: DeviceInfo) -> str:
-    lines = [f"Produkt: {info.product}", f"Serienummer: {info.serial}", f"Läge: {info.mode}"]
+    lines = [
+        f"Produkt: {info.product}", f"Serienummer: {info.serial}",
+        f"Läge: {info.mode}", f"Bootloader: {info.lock_state}",
+    ]
     for name, size in info.sizes:
-        lines.append(f"{name} – {size / (1024 ** 3):.3f} GiB")
+        lines.append(f"{name} – {size / (1024 ** 3):.3f} GiB" if size is not None
+                     else f"{name} – storlek okänd")
     lines.extend(f"Varning: {warning}" for warning in info.warnings)
     return "\n".join(lines)
 
@@ -721,6 +749,8 @@ def run_gui(initial_path: str) -> int:
             f"{describe_progress(progress)}\nÅterstående partitioner: {', '.join(progress.remaining())}."
             if progress else "Alla data i partitionerna kan gå förlorade permanent."
         )
+        if info.lock_state == "låst":
+            detail += "\nBootloadern är låst. Telefonen kan neka raderingen."
         if not messagebox.askyesno(
             "Bekräfta permanent radering",
             f"Radera på {info.product} ({info.serial})?\n{detail}",
