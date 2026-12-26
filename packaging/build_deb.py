@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "rm-partition-reset"
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 MAINTAINER = "Northsw-spec <140842892+Northsw-spec@users.noreply.github.com>"
 TOOLS = ("adb", "fastboot")
 

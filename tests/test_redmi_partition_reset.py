@@ -82,10 +82,39 @@ class ResetTests(unittest.TestCase):
                     self.tool.inspect()
                 self.assertEqual(self.tool.erases, [])
 
-    def test_locked_bootloader_is_rejected(self):
+    def test_locked_bootloader_can_attempt_standard_erase(self):
         self.tool.variables["unlocked"] = "no"
-        with self.assertRaisesRegex(AppError, "låst"):
-            self.tool.inspect()
+        info = self.tool.inspect()
+        self.assertEqual(info.lock_state, "låst")
+        self.assertTrue(any("låst" in warning for warning in info.warnings))
+        self.tool.erase(info, self.messages.append)
+        self.assertEqual([call[3] for call in self.tool.erases], list(PARTITIONS))
+
+    def test_locked_bootloader_denial_is_reported_without_forcing(self):
+        self.tool.variables["unlocked"] = "no"
+        self.tool.erase_results["userdata"] = subprocess.CompletedProcess(
+            [], 1, "", "FAILED (remote: 'Erase is not allowed in lock state')"
+        )
+        with self.assertRaisesRegex(AppError, "låst bootloader"):
+            self.tool.erase(self.tool.inspect(), self.messages.append)
+        self.assertEqual(len(self.tool.erases), 1)
+
+    def test_lock_state_change_stops_before_erase(self):
+        self.tool.variables["unlocked"] = "no"
+        info = self.tool.inspect()
+        self.tool.variables["unlocked"] = "yes"
+        with self.assertRaisesRegex(AppError, "ändrats"):
+            self.tool.erase(info, self.messages.append)
+        self.assertEqual(self.tool.erases, [])
+
+    def test_locked_device_may_hide_partition_size(self):
+        self.tool.variables["unlocked"] = "no"
+        del self.tool.variables["partition-size:metadata"]
+        info = self.tool.inspect()
+        self.assertIn(("metadata", None), info.sizes)
+        self.assertTrue(any("storleken för metadata" in warning for warning in info.warnings))
+        self.tool.erase(info, self.messages.append)
+        self.assertEqual([call[3] for call in self.tool.erases], list(PARTITIONS))
 
     def test_active_update_is_rejected(self):
         for status in ("merging", "snapshotted", "unexpected"):

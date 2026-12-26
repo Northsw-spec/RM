@@ -26,8 +26,10 @@ def create_phone(root):
 
 
 class VirtualPhone:
-    def __init__(self, root):
+    def __init__(self, root, locked=False, allow_locked_erase=False):
         self.root = Path(root).resolve()
+        self.locked = locked
+        self.allow_locked_erase = allow_locked_erase
         if not (self.root / MARKER).is_file():
             raise ValueError("Testtelefonens markör saknas.")
         self.lock = threading.Lock()
@@ -40,7 +42,7 @@ class VirtualPhone:
                     "product": "redmi_test",
                     "serialno": SERIAL,
                     "version": "0.4",
-                    "unlocked": "yes",
+                    "unlocked": "no" if self.locked else "yes",
                     "snapshot-update-status": "none",
                     "is-userspace": "no",
                 }
@@ -55,6 +57,10 @@ class VirtualPhone:
                 name = command.removeprefix("erase:")
                 if name not in ("userdata", "metadata"):
                     return b"FAILpartition not allowed in test"
+                with (self.root / "attempts.log").open("a") as log:
+                    log.write(name + "\n")
+                if self.locked and not self.allow_locked_erase:
+                    return b"FAILErase is not allowed in lock state"
                 path = self.root / f"{name}.img"
                 path.write_bytes(b"\xff" * path.stat().st_size)
                 with (self.root / "erases.log").open("a") as log:
@@ -113,7 +119,11 @@ def shim_main():
     port = os.environ.get("RM_TEST_PORT")
     if real and port:
         os.execv(real, [real, "-s", f"tcp:127.0.0.1:{port}", *args[2:]])
-    response = VirtualPhone(os.environ["RM_TEST_PHONE_DIR"]).command(":".join(args[2:]))
+    response = VirtualPhone(
+        os.environ["RM_TEST_PHONE_DIR"],
+        locked=os.environ.get("RM_TEST_LOCKED") == "1",
+        allow_locked_erase=os.environ.get("RM_TEST_ALLOW_LOCKED_ERASE") == "1",
+    ).command(":".join(args[2:]))
     if response.startswith(b"FAIL"):
         print(f"FAILED (remote: '{response[4:].decode()}')", file=sys.stderr)
         return 1
@@ -127,7 +137,7 @@ def shim_main():
 
 
 @contextmanager
-def simulated_phone(real_fastboot=None):
+def simulated_phone(real_fastboot=None, *, locked=False, allow_locked_erase=False):
     """Skapa en isolerad telefon och en temporär fastboot-ersättare."""
     with tempfile.TemporaryDirectory(prefix="rm-test-phone-") as directory:
         root = Path(directory)
@@ -141,7 +151,7 @@ def simulated_phone(real_fastboot=None):
             "sys.exit(shim_main())\n"
         )
         shim.chmod(0o755)
-        server = FastbootServer(VirtualPhone(storage)) if real_fastboot else None
+        server = FastbootServer(VirtualPhone(storage, locked, allow_locked_erase)) if real_fastboot else None
         thread = None
         if server:
             thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -150,6 +160,8 @@ def simulated_phone(real_fastboot=None):
             "RM_TEST_PHONE_DIR": str(storage),
             "RM_TEST_REAL_FASTBOOT": real_fastboot or "",
             "RM_TEST_PORT": str(server.server_address[1]) if server else "",
+            "RM_TEST_LOCKED": "1" if locked else "0",
+            "RM_TEST_ALLOW_LOCKED_ERASE": "1" if allow_locked_erase else "0",
         }
         try:
             with patch.dict(os.environ, env):
