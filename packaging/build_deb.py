@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Bygg ett Debian 13-paket med Debian-versionerna av adb och fastboot."""
+
+import argparse
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+from urllib.parse import quote
+
+
+ROOT = Path(__file__).resolve().parents[1]
+PACKAGE = "rm-partition-reset"
+VERSION = "1.0.0"
+MAINTAINER = "Northsw-spec <140842892+Northsw-spec@users.noreply.github.com>"
+TOOLS = ("adb", "fastboot")
+
+
+def command(args, *, cwd=None):
+    return subprocess.run(
+        args, cwd=cwd, check=True, text=True, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ).stdout.strip()
+
+
+def parse_dependencies(output):
+    lines = [line for line in output.splitlines() if line.startswith("shlibs:Depends=")]
+    if len(lines) != 1 or not lines[0].partition("=")[2].strip():
+        raise ValueError("dpkg-shlibdeps returnerade inga biblioteksberoenden.")
+    return lines[0].partition("=")[2].strip()
+
+
+def write_file(path, content, mode=0o644):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    path.chmod(mode)
+
+
+def tool_metadata(name):
+    fields = command([
+        "dpkg-query", "-W", "-f=${source:Package}\t${source:Version}", name
+    ]).split("\t")
+    if len(fields) != 2 or fields[0] != "android-platform-tools" or not fields[1]:
+        raise ValueError(f"{name} måste komma från Debians android-platform-tools.")
+    binary = Path("/usr/bin") / name
+    copyright_file = Path("/usr/share/doc") / name / "copyright"
+    if not binary.is_file() or not os.access(binary, os.X_OK) or not copyright_file.is_file():
+        raise ValueError(f"{name} eller dess licensinformation saknas.")
+    return binary, copyright_file, fields[1]
+
+
+def build(output_dir):
+    release = platform.freedesktop_os_release()
+    if release.get("ID") != "debian" or release.get("VERSION_ID") != "13":
+        raise ValueError("Bygget kräver Debian 13.")
+    arch = command(["dpkg", "--print-architecture"])
+    multiarch = command(["dpkg-architecture", "-qDEB_HOST_MULTIARCH"])
+    tools = {name: tool_metadata(name) for name in TOOLS}
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    with tempfile.TemporaryDirectory(prefix="rm-deb-") as directory:
+        temp = Path(directory)
+        source = temp / "source"
+        stage = temp / "package"
+        write_file(source / "debian/control", f"""Source: {PACKAGE}
+Section: utils
+Priority: optional
+Maintainer: {MAINTAINER}
+Standards-Version: 4.7.2
+
+Package: {PACKAGE}
+Architecture: any
+Description: Debian app for Android partition reset
+""")
+        # Beräkna beroenden från exakt de ELF-filer som kopieras in.
+        dependencies = parse_dependencies(command([
+            "dpkg-shlibdeps", "-O", f"-l/usr/lib/{multiarch}/android",
+            *[f"-e{tools[name][0]}" for name in TOOLS],
+        ], cwd=source))
+
+        app_dir = stage / "usr/lib" / PACKAGE
+        platform_dir = app_dir / "platform-tools"
+        platform_dir.mkdir(parents=True)
+        shutil.copy2(ROOT / "redmi_partition_reset.py", app_dir / "redmi_partition_reset.py")
+        doc_dir = stage / "usr/share/doc" / PACKAGE
+        doc_dir.mkdir(parents=True)
+        source_lines = []
+        for name, (binary, notice, version) in tools.items():
+            shutil.copyfile(binary, platform_dir / name)
+            (platform_dir / name).chmod(0o755)
+            shutil.copyfile(notice, doc_dir / f"copyright-{name}")
+            deb_version = quote(version.split(":", 1)[-1], safe="+~.-")
+            source_lines.append(
+                f"{name}: android-platform-tools {version}\n"
+                f"https://sources.debian.org/src/android-platform-tools/{deb_version}/\n"
+            )
+        apache = Path("/usr/share/common-licenses/Apache-2.0")
+        if apache.is_file():
+            shutil.copyfile(apache, doc_dir / "Apache-2.0")
+        write_file(doc_dir / "platform-tools-sources", "\n".join(source_lines))
+        write_file(stage / "usr/bin" / PACKAGE, f"""#!/bin/sh
+exec /usr/bin/python3 /usr/lib/{PACKAGE}/redmi_partition_reset.py "$@"
+""", 0o755)
+        write_file(stage / "usr/share/applications" / f"{PACKAGE}.desktop", f"""[Desktop Entry]
+Type=Application
+Name=RM Partitionsåterställning
+Comment=Radera userdata och metadata via fastboot
+Exec={PACKAGE}
+Terminal=false
+Categories=Utility;
+""")
+        write_file(stage / "DEBIAN/control", f"""Package: {PACKAGE}
+Version: {VERSION}
+Section: utils
+Priority: optional
+Architecture: {arch}
+Maintainer: {MAINTAINER}
+Depends: python3 (>= 3.10), python3-tk, android-udev-rules, {dependencies}
+Description: Grafiskt verktyg för Android-partitioner
+ Raderar userdata och metadata efter kontroll och bekräftelse.
+ Innehåller Debians adb och fastboot.
+""")
+        target = output_dir / f"{PACKAGE}_{VERSION}_{arch}.deb"
+        subprocess.run(
+            ["dpkg-deb", "--root-owner-group", "--build", str(stage), str(target)],
+            check=True,
+        )
+        return target
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
+    args = parser.parse_args()
+    try:
+        print(build(args.output_dir.resolve()))
+        return 0
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        print(f"Bygget misslyckades. {exc}", file=sys.stderr)
+        if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+            print(exc.stderr, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Grafiskt fastboot-verktyg för userdata och metadata. Kräver Python 3.10+."""
+"""Grafiskt fastboot-verktyg för Debian 13 med inbyggda Android-verktyg."""
 
 import argparse
 from dataclasses import dataclass
@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import queue
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -34,19 +33,44 @@ class DeviceInfo:
     warnings: tuple[str, ...]
 
 
-def resolve_fastboot(value: str) -> str:
-    """Hitta ett uttryckligen valt verktyg eller fastboot i PATH."""
-    candidate = value.strip() or shutil.which("fastboot")
-    if not candidate:
-        raise AppError("Fastboot hittades inte. Välj filen från Android SDK Platform-Tools.")
-    path = Path(candidate).expanduser().resolve()
+def resolve_tool(name: str, override: str = "") -> str:
+    """Använd paketets verktyg om ingen sökväg uttryckligen angivits."""
+    if name not in ("adb", "fastboot"):
+        raise AppError("Okänt Android-verktyg.")
+    path = (
+        Path(override.strip()).expanduser() if override.strip()
+        else Path(__file__).resolve().parent / "platform-tools" / name
+    ).resolve()
     if not path.is_file():
-        raise AppError("Den valda fastboot-filen finns inte.")
-    if os.name == "nt" and path.suffix.lower() != ".exe":
-        raise AppError("Välj fastboot.exe från Android SDK Platform-Tools.")
-    if os.name != "nt" and not os.access(path, os.X_OK):
-        raise AppError("Fastboot-filen är inte körbar.")
+        raise AppError(f"{name} saknas. Installera RM-paketet för Debian 13.")
+    if not os.access(path, os.X_OK):
+        raise AppError(f"{name} är inte körbar.")
     return str(path)
+
+
+def resolve_fastboot(value: str = "") -> str:
+    return resolve_tool("fastboot", value)
+
+
+def check_tools(fastboot_override: str = "") -> int:
+    """Kontrollera verktygens versioner utan att kontakta en telefon."""
+    try:
+        for name, argument in (("adb", "version"), ("fastboot", "--version")):
+            path = resolve_tool(name, fastboot_override if name == "fastboot" else "")
+            try:
+                result = subprocess.run(
+                    [path, argument], capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", timeout=10, check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise AppError(f"{name} kunde inte startas. {exc}") from exc
+            if result.returncode:
+                raise AppError(f"{name} rapporterade ett fel. {result.stderr.strip()}")
+            print((result.stdout or result.stderr).strip())
+        return 0
+    except AppError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
 
 
 class Fastboot:
@@ -54,7 +78,6 @@ class Fastboot:
         self.executable = executable
 
     def run(self, args: list[str], timeout: int = 15) -> subprocess.CompletedProcess:
-        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         try:
             return subprocess.run(
                 [self.executable, *args],
@@ -63,7 +86,6 @@ class Fastboot:
                 encoding="utf-8",
                 errors="replace",
                 timeout=timeout,
-                creationflags=flags,
                 check=False,
                 shell=False,
             )
@@ -230,7 +252,7 @@ def run_cli(args: argparse.Namespace) -> int:
 def run_gui(initial_path: str) -> int:
     try:
         import tkinter as tk
-        from tkinter import filedialog, messagebox, ttk
+        from tkinter import messagebox, ttk
     except ImportError:
         print("Tkinter saknas. Använd --scan eller --erase i en terminal.", file=sys.stderr)
         return 1
@@ -254,29 +276,16 @@ def run_gui(initial_path: str) -> int:
         wraplength=570,
     ).grid(row=1, column=0, sticky="w", pady=(5, 15))
 
-    path_row = ttk.Frame(frame)
-    path_row.grid(row=2, column=0, sticky="ew")
-    path_row.columnconfigure(1, weight=1)
-    ttk.Label(path_row, text="Fastboot").grid(row=0, column=0, padx=(0, 8))
-    path = tk.StringVar(value=initial_path)
-    path_entry = ttk.Entry(path_row, textvariable=path)
-    path_entry.grid(row=0, column=1, sticky="ew")
+    ttk.Label(
+        frame,
+        text="Inbyggd fastboot används automatiskt." if not initial_path else "Egen fastboot-sökväg används.",
+    ).grid(row=2, column=0, sticky="w")
 
     events = queue.Queue()
     state = {"busy": False, "info": None, "tool": None}
     confirmation = tk.StringVar()
     status = tk.StringVar(value="Ingen enhet kontrollerad.")
 
-    def browse():
-        selected = filedialog.askopenfilename(
-            title="Välj fastboot från Android SDK Platform-Tools",
-            filetypes=[("Fastboot", "fastboot*"), ("Alla filer", "*")],
-        )
-        if selected:
-            path.set(selected)
-
-    browse_button = ttk.Button(path_row, text="Bläddra", command=browse)
-    browse_button.grid(row=0, column=2, padx=(8, 0))
     scan_button = ttk.Button(frame, text="Kontrollera telefon", command=lambda: scan())
     scan_button.grid(row=3, column=0, sticky="w", pady=12)
     ttk.Label(frame, textvariable=status, justify="left", wraplength=570).grid(
@@ -300,8 +309,7 @@ def run_gui(initial_path: str) -> int:
 
     def update_controls():
         busy = state["busy"]
-        for widget in (path_entry, browse_button, scan_button):
-            widget.configure(state="disabled" if busy else "normal")
+        scan_button.configure(state="disabled" if busy else "normal")
         info = state["info"]
         confirm_entry.configure(state="normal" if info and not busy else "disabled")
         can_erase = info and not busy and confirmation.get() == f"RADERA {info.serial}"
@@ -319,7 +327,7 @@ def run_gui(initial_path: str) -> int:
             return
         invalidate()
         try:
-            tool = Fastboot(resolve_fastboot(path.get()))
+            tool = Fastboot(resolve_fastboot(initial_path))
         except AppError as exc:
             status.set(str(exc))
             return
@@ -392,7 +400,6 @@ def run_gui(initial_path: str) -> int:
         else:
             root.destroy()
 
-    path.trace_add("write", invalidate)
     confirmation.trace_add("write", lambda *_: update_controls())
     root.protocol("WM_DELETE_WINDOW", close)
     update_controls()
@@ -405,11 +412,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Kontrollera eller radera userdata och metadata via Android fastboot."
     )
-    parser.add_argument("--fastboot", default="", help="Sökväg till fastboot eller fastboot.exe.")
+    parser.add_argument("--fastboot", default="", help="Valfri alternativ fastboot-sökväg för utveckling.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--scan", action="store_true", help="Kontrollera utan att radera.")
     mode.add_argument("--erase", action="store_true", help="Radera med bekräftelse i terminalen.")
+    mode.add_argument("--check-tools", action="store_true", help="Kontrollera inbyggda verktyg utan telefon.")
     args = parser.parse_args()
+    if args.check_tools:
+        return check_tools(args.fastboot)
     if args.scan or args.erase:
         return run_cli(args)
     return run_gui(args.fastboot)
