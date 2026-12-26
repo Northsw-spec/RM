@@ -2,14 +2,16 @@
 """Grafiskt fastboot-verktyg för Debian 13 med inbyggda Android-verktyg."""
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import os
 from pathlib import Path
 import queue
 import re
+import shlex
 import subprocess
 import sys
 import threading
+import time
 
 
 PARTITIONS = ("userdata", "metadata")
@@ -19,10 +21,24 @@ UNSUPPORTED = re.compile(
     r"unsupported|not implemented|invalid variable",
     re.IGNORECASE,
 )
+REMOTE_BUSY = re.compile(
+    r"FAILED\s*\(remote:\s*['\"](?:device |partition )?busy['\"]\s*\)",
+    re.IGNORECASE,
+)
+READ_TRANSIENT = re.compile(
+    r"no devices? (?:found|connected)|device (?:disconnected|not found|offline)|"
+    r"transport (?:error|closed)|resource temporarily unavailable",
+    re.IGNORECASE,
+)
+RETRY_DELAYS = (1, 3)
 
 
 class AppError(Exception):
     """Ett fel som kan visas för användaren."""
+
+
+class CommandTimeout(AppError):
+    """Fastboot-processen svarade inte i tid."""
 
 
 @dataclass(frozen=True)
@@ -31,6 +47,22 @@ class DeviceInfo:
     product: str
     sizes: tuple[tuple[str, int], ...]
     warnings: tuple[str, ...]
+    mode: str = "okänt"
+
+
+@dataclass
+class EraseProgress:
+    expected: DeviceInfo
+    completed: list[str] = field(default_factory=list)
+    uncertain: str | None = None
+
+    def remaining(self) -> tuple[str, ...]:
+        if self.completed != list(PARTITIONS[:len(self.completed)]):
+            raise AppError("Ogiltig raderingsstatus.")
+        remaining = PARTITIONS[len(self.completed):]
+        if self.uncertain and (not remaining or self.uncertain != remaining[0]):
+            raise AppError("Ogiltig status för obekräftad radering.")
+        return remaining
 
 
 @dataclass(frozen=True)
@@ -113,6 +145,7 @@ def check_tools(fastboot_override: str = "") -> int:
 class Fastboot:
     def __init__(self, executable: str):
         self.executable = executable
+        self._wait_cancel = None
 
     def run(self, args: list[str], timeout: int = 15) -> subprocess.CompletedProcess:
         try:
@@ -127,12 +160,37 @@ class Fastboot:
                 shell=False,
             )
         except subprocess.TimeoutExpired as exc:
-            raise AppError(
+            if "erase" not in args:
+                raise CommandTimeout("Fastboot svarade inte i tid vid läsning.") from exc
+            raise CommandTimeout(
                 "Fastboot svarade inte i tid. Om ett raderingskommando skickades "
                 "kan det ändå ha påbörjats. Kontrollera telefonen innan du försöker igen."
             ) from exc
         except OSError as exc:
             raise AppError(f"Fastboot kunde inte startas. {exc}") from exc
+
+    def read(self, args: list[str]) -> subprocess.CompletedProcess:
+        """Försök läsa igen vid tillfälliga transportfel. Skickar inga skrivkommandon."""
+        for attempt in range(len(RETRY_DELAYS) + 1):
+            if self._wait_cancel and self._wait_cancel.is_set():
+                raise AppError("Väntan avbröts.")
+            try:
+                result = self.run(args)
+            except CommandTimeout:
+                if attempt == len(RETRY_DELAYS):
+                    raise
+            else:
+                if (
+                    not READ_TRANSIENT.search(self.output(result))
+                    or attempt == len(RETRY_DELAYS)
+                ):
+                    return result
+            if self._wait_cancel:
+                if self._wait_cancel.wait(RETRY_DELAYS[attempt]):
+                    raise AppError("Väntan avbröts.")
+            else:
+                time.sleep(RETRY_DELAYS[attempt])
+        raise AssertionError("Läsförsöken kunde inte slutföras.")
 
     @staticmethod
     def output(result: subprocess.CompletedProcess) -> str:
@@ -143,7 +201,7 @@ class Fastboot:
         return output[-1200:] or "Inget svar från fastboot."
 
     def one_device(self) -> str:
-        result = self.run(["devices"])
+        result = self.read(["devices"])
         output = self.output(result)
         if result.returncode or FAILURE.search(output) or "no permissions" in output.lower():
             raise AppError("Enhetslistan kunde inte läsas. " + self.error_detail(output))
@@ -188,20 +246,38 @@ class Fastboot:
         report.append("Diagnosen ändrar inga telefonpartitioner.")
         return "\n".join(report)
 
-    def getvar(self, serial: str, name: str, optional: bool = False) -> str | None:
-        result = self.run(["-s", serial, "getvar", name])
-        output = self.output(result)
-        failed = result.returncode != 0 or bool(FAILURE.search(output))
-        if failed:
-            if optional and UNSUPPORTED.search(output):
-                return None
-            raise AppError(f"Kan inte läsa {name}. " + self.error_detail(output))
+    @staticmethod
+    def variable_value(output: str, name: str) -> str | None:
         pattern = rf"^[ \t]*(?:\(bootloader\)[ \t]*)?{re.escape(name)}:[ \t]*(.*?)[ \t\r]*$"
         match = re.search(pattern, output, re.MULTILINE | re.IGNORECASE)
-        value = match.group(1).strip() if match else ""
+        return (match.group(1).strip() or None) if match else None
+
+    def getvar(
+        self, serial: str, name: str, optional: bool = False, cache: dict | None = None,
+    ) -> str | None:
+        result = self.read(["-s", serial, "getvar", name])
+        output = self.output(result)
+        failed = result.returncode != 0 or bool(FAILURE.search(output))
+        if failed and not UNSUPPORTED.search(output):
+            raise AppError(f"Kan inte läsa {name}. " + self.error_detail(output))
+        value = None if failed else self.variable_value(output, name)
+        if not value and cache is not None:
+            if "all" not in cache:
+                # Vissa enheter svarar bara med getvar all.
+                try:
+                    all_result = self.read(["-s", serial, "getvar", "all"])
+                    all_output = self.output(all_result)
+                    cache["all"] = (
+                        all_output if not all_result.returncode and not FAILURE.search(all_output) else ""
+                    )
+                except AppError:
+                    cache["all"] = ""
+            value = self.variable_value(cache["all"], name)
         if not value:
             if optional:
                 return None
+            if failed:
+                raise AppError(f"Kan inte läsa {name}. " + self.error_detail(output))
             raise AppError(f"Telefonen rapporterade inget värde för {name}.")
         return value
 
@@ -209,12 +285,13 @@ class Fastboot:
         if not targets or any(name not in PARTITIONS for name in targets):
             raise AppError("Ogiltig partitionslista.")
         serial = self.one_device()
-        product = self.getvar(serial, "product")
+        cache = {}
+        product = self.getvar(serial, "product", cache=cache)
         if not product or not re.fullmatch(r"[A-Za-z0-9._-]+", product):
             raise AppError("Telefonens produktnamn kunde inte verifieras.")
 
         warnings = []
-        unlocked = self.getvar(serial, "unlocked", optional=True)
+        unlocked = self.getvar(serial, "unlocked", optional=True, cache=cache)
         if unlocked is None:
             warnings.append("Bootloaderns låsstatus kunde inte läsas. Telefonen kan neka radering.")
         elif unlocked.lower() in ("no", "false", "0"):
@@ -222,7 +299,7 @@ class Fastboot:
         elif unlocked.lower() not in ("yes", "true", "1"):
             raise AppError("Bootloaderns låsstatus har ett okänt värde.")
 
-        snapshot = self.getvar(serial, "snapshot-update-status", optional=True)
+        snapshot = self.getvar(serial, "snapshot-update-status", optional=True, cache=cache)
         if snapshot is None:
             warnings.append("Status för pågående systemuppdatering kunde inte läsas.")
         elif snapshot.lower() != "none":
@@ -231,14 +308,24 @@ class Fastboot:
                 f"({snapshot}). Slutför uppdateringen innan du försöker igen."
             )
 
+        userspace = self.getvar(serial, "is-userspace", optional=True, cache=cache)
+        mode = {"yes": "fastbootd", "no": "bootloader"}.get(
+            (userspace or "").lower(), "okänt"
+        )
         sizes = []
         for name in targets:
-            slot = self.getvar(serial, f"has-slot:{name}", optional=True)
+            slot = self.getvar(serial, f"has-slot:{name}", optional=True, cache=cache)
             if slot is None:
                 warnings.append(f"Det gick inte att läsa om {name} använder platser.")
             elif slot.lower() not in ("no", "false", "0"):
                 raise AppError(f"{name} är platsindelad eller har okänd platsstatus.")
-            raw_size = self.getvar(serial, f"partition-size:{name}")
+            logical = self.getvar(serial, f"is-logical:{name}", optional=True, cache=cache)
+            if logical and logical.lower() in ("yes", "true", "1") and mode != "fastbootd":
+                raise AppError(
+                    f"{name} är en logisk partition. Starta fastbootd manuellt om telefonen "
+                    f"stöder det och kontrollera sedan telefonen igen.\n{self.mode_command(serial, 'fastboot')}"
+                )
+            raw_size = self.getvar(serial, f"partition-size:{name}", cache=cache)
             try:
                 size = int(raw_size, 16 if raw_size.lower().startswith("0x") else 10)
             except (TypeError, ValueError) as exc:
@@ -246,55 +333,152 @@ class Fastboot:
             if size <= 0:
                 raise AppError(f"Partitionen {name} kunde inte verifieras.")
             sizes.append((name, size))
-        return DeviceInfo(serial, product, tuple(sizes), tuple(warnings))
+        return DeviceInfo(serial, product, tuple(sizes), tuple(warnings), mode)
 
-    def erase(self, expected: DeviceInfo, notify) -> None:
+    @staticmethod
+    def check_device(expected: DeviceInfo, current: DeviceInfo, allow_mode_change=False) -> None:
+        expected_sizes = dict(expected.sizes)
+        if (
+            current.serial != expected.serial
+            or current.product != expected.product
+            or any(expected_sizes.get(name) != size for name, size in current.sizes)
+            or (not allow_mode_change and (
+                current.mode != expected.mode
+                or any(w not in expected.warnings for w in current.warnings)
+            ))
+        ):
+            raise AppError("Enheten eller dess rapporterade status har ändrats.")
+
+    def inspect_resume(self, progress: EraseProgress) -> DeviceInfo:
+        remaining = progress.remaining()
+        if not remaining:
+            raise AppError("Alla partitioner har redan bekräftats.")
+        current = self.inspect(remaining)
+        # Läget och varningarna visas för ny bekräftelse före fortsatt radering.
+        self.check_device(progress.expected, current, allow_mode_change=True)
+        return current
+
+    def wait_for_device(self, progress: EraseProgress | None, cancel, notify) -> DeviceInfo | None:
+        """Vänta med enbart läsningar tills rätt telefon kan kontrolleras eller väntan avbryts."""
+        self._wait_cancel = cancel
+        previous = None
+        try:
+            while not cancel.is_set():
+                try:
+                    info = self.inspect_resume(progress) if progress else self.inspect()
+                    return None if cancel.is_set() else info
+                except AppError as exc:
+                    message = str(exc)
+                    if message != previous:
+                        notify(message)
+                        previous = message
+                cancel.wait(2)
+            return None
+        finally:
+            self._wait_cancel = None
+
+    def mode_command(self, serial: str, target: str) -> str:
+        if target not in ("fastboot", "bootloader"):
+            raise AppError("Ogiltigt fastboot-läge.")
+        return shlex.join([self.executable, "-s", serial, "reboot", target])
+
+    def recovery_hint(self, mode: str, serial: str) -> str:
+        alternative = "bootloaderns fastboot-läge" if mode == "fastbootd" else "fastbootd"
+        target = "bootloader" if mode == "fastbootd" else "fastboot"
+        return (
+            f"Om telefonen stöder det kan du själv byta till {alternative} och "
+            "kontrollera telefonen igen. Följande kommando startar om telefonen om du kör det själv.\n"
+            + self.mode_command(serial, target)
+        )
+
+    def erase(
+        self, expected: DeviceInfo, notify, progress: EraseProgress | None = None,
+        retry_uncertain: bool = False,
+    ) -> None:
         if tuple(name for name, _ in expected.sizes) != PARTITIONS:
             raise AppError("En fullständig kontroll av båda partitionerna krävs.")
-        completed = []
-        for index, name in enumerate(PARTITIONS):
-            try:
-                current = self.inspect(PARTITIONS[index:])
-                expected_sizes = dict(expected.sizes)
-                if (
-                    current.serial != expected.serial
-                    or current.product != expected.product
-                    or any(expected_sizes[n] != size for n, size in current.sizes)
-                    or any(w not in expected.warnings for w in current.warnings)
-                ):
-                    raise AppError("Enheten eller dess rapporterade status har ändrats.")
-            except AppError as exc:
-                done = ", ".join(completed) or "inga"
-                raise AppError(f"Kontrollen avbröts. Bekräftat raderade partitioner: {done}. {exc}") from exc
+        if progress is None:
+            progress = EraseProgress(expected)
+        if progress.expected != expected:
+            raise AppError("Raderingsstatusen tillhör en annan kontroll.")
+        remaining = progress.remaining()
+        if progress.uncertain and not retry_uncertain:
+            raise AppError("Tidigare radering är obekräftad. Ny bekräftelse krävs.")
 
-            notify(f"Skickar raderingskommando för {name} …")
-            try:
-                result = self.run(["-s", expected.serial, "erase", name], timeout=300)
-                output = self.output(result)
+        for index, name in enumerate(remaining):
+            targets = remaining[index:]
+            for attempt in range(len(RETRY_DELAYS) + 1):
+                done = ", ".join(progress.completed) or "inga"
+                try:
+                    current = self.inspect(targets)
+                    self.check_device(expected, current)
+                except AppError as exc:
+                    raise AppError(
+                        f"Kontrollen avbröts. Bekräftat raderade partitioner: {done}. {exc}"
+                    ) from exc
+
+                notify(f"Skickar raderingskommando för {name} …")
+                # Ett avbrutet kommando kan ha hunnit påverka telefonen.
+                progress.uncertain = name
+                try:
+                    result = self.run(["-s", expected.serial, "erase", name], timeout=300)
+                    output = self.output(result)
+                except AppError as exc:
+                    raise AppError(
+                        f"Raderingen av {name} kunde inte bekräftas. "
+                        f"Tidigare bekräftat raderade partitioner: {done}. "
+                        f"{name} kan ha påverkats. Kontrollera telefonen innan nytt försök. {exc}"
+                    ) from exc
                 success = re.search(
                     rf"Erasing\s+['\"]{re.escape(name)}['\"]\s+OKAY\b",
                     output,
                     re.IGNORECASE,
                 )
-                if result.returncode or FAILURE.search(output) or not success:
-                    raise AppError(self.error_detail(output))
-            except AppError as exc:
-                done = ", ".join(completed) or "inga"
+                if not result.returncode and not FAILURE.search(output) and success:
+                    progress.completed.append(name)
+                    progress.uncertain = None
+                    notify(f"Fastboot bekräftade radering av {name}.")
+                    break
+
+                # Bara ett uttryckligt tillfälligt svar från enheten får automatiskt
+                # upprepas. Identitet och status kontrolleras på nytt före varje försök.
+                if (
+                    not success and result.returncode
+                    and len(FAILURE.findall(output)) == 1
+                    and REMOTE_BUSY.search(output)
+                    and attempt < len(RETRY_DELAYS)
+                ):
+                    notify(f"Telefonen svarade tillfälligt upptagen. Nytt försök med {name}.")
+                    time.sleep(RETRY_DELAYS[attempt])
+                    continue
                 raise AppError(
                     f"Raderingen av {name} kunde inte bekräftas. "
                     f"Tidigare bekräftat raderade partitioner: {done}. "
-                    f"{name} kan ha påverkats. Kontrollera telefonen innan nytt försök. {exc}"
-                ) from exc
-            completed.append(name)
-            notify(f"Fastboot bekräftade radering av {name}.")
+                    f"{name} kan ha påverkats. Kontrollera telefonen innan nytt försök. "
+                    f"{self.error_detail(output)}\n{self.recovery_hint(current.mode, expected.serial)}"
+                )
 
 
 def describe(info: DeviceInfo) -> str:
-    lines = [f"Produkt: {info.product}", f"Serienummer: {info.serial}"]
+    lines = [f"Produkt: {info.product}", f"Serienummer: {info.serial}", f"Läge: {info.mode}"]
     for name, size in info.sizes:
         lines.append(f"{name} – {size / (1024 ** 3):.3f} GiB")
     lines.extend(f"Varning: {warning}" for warning in info.warnings)
     return "\n".join(lines)
+
+
+def describe_progress(progress: EraseProgress) -> str:
+    completed = ", ".join(progress.completed) or "inga"
+    text = f"Bekräftat raderade partitioner: {completed}."
+    if progress.uncertain:
+        text += f" Raderingen av {progress.uncertain} är obekräftad och kan ha påbörjats."
+    return text
+
+
+def accept_resume(progress: EraseProgress, current: DeviceInfo) -> None:
+    """Anropas först efter att användaren bekräftat den nya kontrollen."""
+    Fastboot.check_device(progress.expected, current, allow_mode_change=True)
+    progress.expected = replace(progress.expected, mode=current.mode, warnings=current.warnings)
 
 
 def run_cli(args: argparse.Namespace) -> int:
@@ -312,11 +496,46 @@ def run_cli(args: argparse.Namespace) -> int:
         if input(f"Skriv exakt {phrase} för att fortsätta. ") != phrase:
             print("Avbrutet. Inga raderingskommandon skickades.")
             return 1
-        tool.erase(info, print)
-        print("Klart. Omstart sker manuellt.")
-        return 0
+        progress = EraseProgress(info)
+        retry_uncertain = False
+        while True:
+            try:
+                tool.erase(progress.expected, print, progress, retry_uncertain=retry_uncertain)
+                print("Klart. Omstart sker manuellt.")
+                return 0
+            except AppError as exc:
+                print(f"Åtgärden avbröts. {exc}\n{describe_progress(progress)}", file=sys.stderr)
+            print(
+                "Kontrollera telefonen. Du kan ansluta den igen eller manuellt byta "
+                "mellan bootloaderns fastboot och fastbootd om telefonen stöder det."
+            )
+            while True:
+                choice = input("Retur kontrollerar en gång, VÄNTA upprepar, AVSLUTA avslutar. ").strip()
+                if choice == "AVSLUTA":
+                    return 1
+                try:
+                    if choice == "VÄNTA":
+                        current = tool.wait_for_device(progress, threading.Event(), print)
+                    else:
+                        current = tool.inspect_resume(progress)
+                except AppError as exc:
+                    print(f"Kontrollen misslyckades. {exc}", file=sys.stderr)
+                    continue
+                if current is None:
+                    return 1
+                print(describe(current))
+                print(describe_progress(progress))
+                if input(f"Skriv exakt FORTSÄTT {info.serial} för att fortsätta, eller AVSLUTA. ") != (
+                    f"FORTSÄTT {info.serial}"
+                ):
+                    return 1
+                accept_resume(progress, current)
+                retry_uncertain = True
+                break
     except (AppError, EOFError, KeyboardInterrupt) as exc:
         print(f"Avbrutet. {exc}", file=sys.stderr)
+        if "progress" in locals():
+            print(describe_progress(progress), file=sys.stderr)
         return 1
 
 
@@ -353,7 +572,8 @@ def run_gui(initial_path: str) -> int:
     ).grid(row=2, column=0, sticky="w")
 
     events = queue.Queue()
-    state = {"busy": False, "info": None, "tool": None}
+    state = {"busy": False, "waiting": False, "info": None, "tool": None, "progress": None}
+    wait_cancel = threading.Event()
     confirmation = tk.StringVar()
     status = tk.StringVar(value="Ingen enhet kontrollerad.")
 
@@ -363,6 +583,10 @@ def run_gui(initial_path: str) -> int:
     scan_button.pack(side="left")
     diagnostic_button = ttk.Button(action_row, text="USB-diagnos", command=lambda: diagnose())
     diagnostic_button.pack(side="left", padx=(8, 0))
+    wait_button = ttk.Button(action_row, text="Vänta på telefon", command=lambda: wait_for_phone())
+    wait_button.pack(side="left", padx=(8, 0))
+    reset_button = ttk.Button(action_row, text="Avsluta försök", command=lambda: discard())
+    reset_button.pack(side="left", padx=(8, 0))
     ttk.Label(frame, textvariable=status, justify="left", wraplength=570).grid(
         row=4, column=0, sticky="w"
     )
@@ -393,9 +617,16 @@ def run_gui(initial_path: str) -> int:
         busy = state["busy"]
         scan_button.configure(state="disabled" if busy else "normal")
         diagnostic_button.configure(state="disabled" if busy else "normal")
+        wait_button.configure(
+            text="Avbryt väntan" if state["waiting"] else "Vänta på telefon",
+            state="normal" if state["waiting"] or not busy else "disabled",
+        )
+        reset_button.configure(state="normal" if state["progress"] and not busy else "disabled")
         info = state["info"]
         confirm_entry.configure(state="normal" if info and not busy else "disabled")
-        can_erase = info and not busy and confirmation.get() == f"RADERA {info.serial}"
+        verb = "FORTSÄTT" if state["progress"] else "RADERA"
+        can_erase = info and not busy and confirmation.get() == f"{verb} {info.serial}"
+        erase_button.configure(text="Fortsätt radering" if state["progress"] else "Radera båda partitionerna")
         erase_button.configure(state="normal" if can_erase else "disabled")
 
     def invalidate(*_):
@@ -417,10 +648,43 @@ def run_gui(initial_path: str) -> int:
         state["busy"] = True
         status.set("Kontrollerar telefonen …")
         update_controls()
+        progress = state["progress"]
 
         def worker():
             try:
-                events.put(("scan_ok", (tool, tool.inspect())))
+                info = tool.inspect_resume(progress) if progress else tool.inspect()
+                events.put(("scan_ok", (tool, info)))
+            except Exception as exc:
+                events.put(("error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def wait_for_phone():
+        if state["waiting"]:
+            wait_cancel.set()
+            status.set("Avbryter väntan …")
+            return
+        if state["busy"]:
+            return
+        invalidate()
+        try:
+            tool = Fastboot(resolve_fastboot(initial_path))
+        except AppError as exc:
+            status.set(str(exc))
+            return
+        wait_cancel.clear()
+        state["busy"] = True
+        state["waiting"] = True
+        status.set("Väntar på telefonen. Endast läsning utförs.")
+        update_controls()
+        progress = state["progress"]
+
+        def worker():
+            try:
+                info = tool.wait_for_device(
+                    progress, wait_cancel, lambda line: events.put(("wait_status", line))
+                )
+                events.put(("wait_ok", (tool, info)) if info else ("wait_cancelled", None))
             except Exception as exc:
                 events.put(("error", str(exc)))
 
@@ -449,49 +713,102 @@ def run_gui(initial_path: str) -> int:
 
     def erase():
         info, tool = state["info"], state["tool"]
-        if state["busy"] or not info or confirmation.get() != f"RADERA {info.serial}":
+        progress = state["progress"]
+        verb = "FORTSÄTT" if progress else "RADERA"
+        if state["busy"] or not info or confirmation.get() != f"{verb} {info.serial}":
             return
+        detail = (
+            f"{describe_progress(progress)}\nÅterstående partitioner: {', '.join(progress.remaining())}."
+            if progress else "Alla data i partitionerna kan gå förlorade permanent."
+        )
         if not messagebox.askyesno(
             "Bekräfta permanent radering",
-            f"Radera userdata och metadata på {info.product} ({info.serial})?\n"
-            "Alla data i partitionerna kan gå förlorade permanent.",
+            f"Radera på {info.product} ({info.serial})?\n{detail}",
             icon="warning",
         ):
             return
+        resuming = progress is not None
+        if progress:
+            accept_resume(progress, info)
+        else:
+            progress = EraseProgress(info)
+            state["progress"] = progress
         state["busy"] = True
         status.set("Radering pågår. Koppla inte från telefonen.")
         update_controls()
 
         def worker():
             try:
-                tool.erase(info, lambda line: events.put(("log", line)))
+                tool.erase(
+                    progress.expected, lambda line: events.put(("log", line)),
+                    progress, retry_uncertain=resuming,
+                )
                 events.put(("erase_ok", "Raderingen bekräftades. Starta om telefonen manuellt."))
             except Exception as exc:
-                events.put(("error", str(exc)))
+                events.put(("erase_error", str(exc)))
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def discard():
+        progress = state["progress"]
+        if state["busy"] or not progress:
+            return
+        if messagebox.askyesno(
+            "Avsluta försök",
+            f"{describe_progress(progress)}\nAvsluta försöket och glöm dess status? "
+            "En ny kontroll kan följas av en ny radering.",
+            icon="warning",
+        ):
+            state["progress"] = None
+            invalidate()
+            log_line("Försöket avslutades av användaren.")
+
+    poll_id = None
+
     def poll():
+        nonlocal poll_id
         try:
             while True:
                 kind, value = events.get_nowait()
                 if kind == "log":
                     log_line(value)
                     continue
+                if kind == "wait_status":
+                    status.set("Väntar på rätt telefon. " + value)
+                    continue
                 state["busy"] = False
-                if kind == "scan_ok":
+                state["waiting"] = False
+                if kind in ("scan_ok", "wait_ok"):
                     state["tool"], state["info"] = value
                     info = state["info"]
-                    status.set(describe(info) + f"\nSkriv RADERA {info.serial}")
+                    progress = state["progress"]
+                    if progress:
+                        status.set(
+                            describe(info) + f"\n{describe_progress(progress)}"
+                            f"\nSkriv FORTSÄTT {info.serial}"
+                        )
+                    else:
+                        status.set(describe(info) + f"\nSkriv RADERA {info.serial}")
                     log_line("Telefonen kontrollerades. Inga data ändrades.")
+                elif kind == "wait_cancelled":
+                    invalidate()
+                    status.set("Väntan avbröts. Inga raderingskommandon skickades under väntan.")
                 elif kind == "diagnose_ok":
                     invalidate()
                     status.set("USB-diagnosen är klar. Se loggen för detaljer.")
                     log_line(value)
                 elif kind == "erase_ok":
+                    state["progress"] = None
                     invalidate()
                     status.set(value)
                     log_line(value)
+                elif kind == "erase_error":
+                    progress = state["progress"]
+                    invalidate()
+                    status.set("Raderingen avbröts. Kontrollera telefonen igen för att fortsätta.")
+                    detail = value + "\n" + describe_progress(progress)
+                    log_line(detail)
+                    messagebox.showerror("Raderingen avbröts", detail)
                 else:
                     invalidate()
                     status.set("Åtgärden avbröts. Se loggen för detaljer.")
@@ -500,18 +817,20 @@ def run_gui(initial_path: str) -> int:
                 update_controls()
         except queue.Empty:
             pass
-        root.after(100, poll)
+        poll_id = root.after(100, poll)
 
     def close():
         if state["busy"]:
             messagebox.showinfo("Arbete pågår", "Vänta tills fastboot har svarat.")
         else:
+            if poll_id is not None:
+                root.after_cancel(poll_id)
             root.destroy()
 
     confirmation.trace_add("write", lambda *_: update_controls())
     root.protocol("WM_DELETE_WINDOW", close)
     update_controls()
-    root.after(100, poll)
+    poll_id = root.after(100, poll)
     root.mainloop()
     return 0
 
