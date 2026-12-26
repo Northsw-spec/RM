@@ -26,16 +26,30 @@ def create_phone(root):
 
 
 class VirtualPhone:
-    def __init__(self, root, locked=False, allow_locked_erase=False):
+    def __init__(self, root, allow_locked_erase=False, unlock_ability=None):
         self.root = Path(root).resolve()
-        self.locked = locked
         self.allow_locked_erase = allow_locked_erase
+        self.unlock_ability = unlock_ability
         if not (self.root / MARKER).is_file():
             raise ValueError("Testtelefonens markör saknas.")
         self.lock = threading.Lock()
 
+    @property
+    def locked(self):
+        return (self.root / ".locked").exists()
+
     def command(self, command):
         with self.lock:
+            if command == "flashing get_unlock_ability":
+                if self.unlock_ability is None:
+                    return b"FAILunknown command"
+                return f"INFOget_unlock_ability: {self.unlock_ability}".encode()
+            if command == "flashing unlock":
+                if not self.locked or self.unlock_ability != 1:
+                    return b"FAILunlock not allowed"
+                (self.root / ".locked").unlink()
+                (self.root / "unlock.log").write_text("unlock\n")
+                return b"OKAY"
             if command.startswith("getvar:"):
                 name = command.removeprefix("getvar:")
                 values = {
@@ -92,6 +106,9 @@ class FastbootHandler(socketserver.BaseRequestHandler):
                     return
                 command = read_exact(self.request, size).decode("ascii")
                 response = self.server.phone.command(command)
+                if response.startswith(b"INFO"):
+                    self.request.sendall(struct.pack(">Q", len(response)) + response)
+                    response = b"OKAY"
                 self.request.sendall(struct.pack(">Q", len(response)) + response)
         except (EOFError, OSError, UnicodeError):
             return
@@ -121,9 +138,10 @@ def shim_main():
         os.execv(real, [real, "-s", f"tcp:127.0.0.1:{port}", *args[2:]])
     response = VirtualPhone(
         os.environ["RM_TEST_PHONE_DIR"],
-        locked=os.environ.get("RM_TEST_LOCKED") == "1",
         allow_locked_erase=os.environ.get("RM_TEST_ALLOW_LOCKED_ERASE") == "1",
-    ).command(":".join(args[2:]))
+        unlock_ability=int(os.environ["RM_TEST_UNLOCK_ABILITY"])
+        if os.environ.get("RM_TEST_UNLOCK_ABILITY") else None,
+    ).command(" ".join(args[2:]) if args[2] == "flashing" else ":".join(args[2:]))
     if response.startswith(b"FAIL"):
         print(f"FAILED (remote: '{response[4:].decode()}')", file=sys.stderr)
         return 1
@@ -131,17 +149,22 @@ def shim_main():
         print(f"{args[3]}: {response[4:].decode()}", file=sys.stderr)
     elif args[2] == "erase":
         print(f"Erasing '{args[3]}' OKAY [ 0.1s]", file=sys.stderr)
+    elif args[2] == "flashing":
+        if response.startswith(b"INFO"):
+            print("(bootloader) " + response[4:].decode(), file=sys.stderr)
     else:
         return 1
     return 0
 
 
 @contextmanager
-def simulated_phone(real_fastboot=None, *, locked=False, allow_locked_erase=False):
+def simulated_phone(real_fastboot=None, *, locked=False, allow_locked_erase=False, unlock_ability=None):
     """Skapa en isolerad telefon och en temporär fastboot-ersättare."""
     with tempfile.TemporaryDirectory(prefix="rm-test-phone-") as directory:
         root = Path(directory)
         storage = create_phone(root / "storage")
+        if locked:
+            (storage / ".locked").touch()
         shim = root / "fastboot"
         shim.write_text(
             f"#!{sys.executable}\n"
@@ -151,7 +174,9 @@ def simulated_phone(real_fastboot=None, *, locked=False, allow_locked_erase=Fals
             "sys.exit(shim_main())\n"
         )
         shim.chmod(0o755)
-        server = FastbootServer(VirtualPhone(storage, locked, allow_locked_erase)) if real_fastboot else None
+        server = FastbootServer(
+            VirtualPhone(storage, allow_locked_erase, unlock_ability)
+        ) if real_fastboot else None
         thread = None
         if server:
             thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -160,8 +185,8 @@ def simulated_phone(real_fastboot=None, *, locked=False, allow_locked_erase=Fals
             "RM_TEST_PHONE_DIR": str(storage),
             "RM_TEST_REAL_FASTBOOT": real_fastboot or "",
             "RM_TEST_PORT": str(server.server_address[1]) if server else "",
-            "RM_TEST_LOCKED": "1" if locked else "0",
             "RM_TEST_ALLOW_LOCKED_ERASE": "1" if allow_locked_erase else "0",
+            "RM_TEST_UNLOCK_ABILITY": str(unlock_ability) if unlock_ability is not None else "",
         }
         try:
             with patch.dict(os.environ, env):

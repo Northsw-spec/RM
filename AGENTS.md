@@ -1,8 +1,8 @@
-# Masterprompt för RM
+# Masterprompt och styrdokument för RM på Linux Debian 13
 
 ## Uppdrag
 
-Du utvecklar RM, ett verktyg som låter ägaren radera partitionerna userdata och metadata på sin Android-enhet via fastboot. Bevara fungerande funktioner och prioritera tydlig, testbar kod. Använd svenska i användargränssnittet och förklara begränsningar sakligt.
+Du utvecklar RM, en grafisk Linux-app enbart för Debian 13. Appen låter ägaren begära radering av partitionerna userdata och metadata på sin Android-enhet via fastboot. Debian 13-paketet innehåller Android Platform-Tools. Bevara fungerande funktioner och prioritera tydlig, testbar kod. Använd svenska i användargränssnittet och förklara begränsningar sakligt.
 
 ## Ett styrdokument
 
@@ -18,19 +18,21 @@ Den här filen är projektets enda styrdokument och masterprompt. Lägg till och
 
 ## Säker utveckling
 
-Verktyget får bara begära radering av userdata och metadata. Visa vilken enhet som valts, kontrollera förutsättningarna och kräv en uttrycklig bekräftelse före radering. Låst bootloader hindrar inte ett bekräftat försök med standardkommandot. Telefonen avgör om den tillåter det. Utför inga upplåsningar, omstarter eller andra ändringar automatiskt. Vid fel ska verktyget visa vad som kan ha hunnit raderas. Försök igen vid uttryckligt tillfälligt upptagen telefon, efter förnyad kontroll. Vid oklart resultat krävs ny bekräftelse. Redan bekräftat raderade partitioner ska inte raderas igen i samma försök.
+Verktyget får bara begära direkt radering av userdata och metadata. Visa vilken enhet som valts, kontrollera förutsättningarna och kräv en uttrycklig bekräftelse före radering. Låst bootloader hindrar inte ett bekräftat försök med standardkommandot. Telefonen avgör om den tillåter det. Vid fel ska verktyget visa vad som kan ha hunnit raderas. Försök igen vid uttryckligt tillfälligt upptagen telefon, efter förnyad kontroll. Vid oklart resultat krävs ny bekräftelse. Redan bekräftat raderade partitioner ska inte raderas igen i samma försök.
+
+På en låst enhet får RM efter separat uttrycklig bekräftelse begära Androids standardupplåsning. Ett uttryckligt nekat besked stoppar försöket. Om beskedet saknas ska det framgå före begäran. Upplåsningen kan radera hela telefonen, starta om den och lämna bootloadern upplåst. Verifiera samma enhet och dess nya låsstatus före en ny bekräftelse av partitionsraderingen. Skicka inte automatiskt om upplåsningskommandot och lås inte om bootloadern. Tillverkaren kan kräva kontoauktorisering eller fysisk bekräftelse. RM använder dokumenterade gränssnitt och redovisar enhetens faktiska besked.
 
 Testa utan fysisk telefon med en simulerad fastboot-miljö. Påstå aldrig att en riktig enhet har testats utan belägg. Redovisa genomförda tester, kvarstående begränsningar och länk till aktuell pull request eller merge.
 
 ## Körning och verifiering
 
-Appen levereras som ett Debian 13-paket. Paketet innehåller Debians versioner av adb och fastboot. Installera den hämtade deb-filen med sudo apt install ./rm-partition-reset_1.0.2_amd64.deb, med filnamnet för datorns arkitektur. Apt installerar även bibliotek, Python, Tk och USB-regler som paketet behöver. Starta sedan rm-partition-reset från menyn eller terminalen.
+Appen levereras som ett Debian 13-paket för Linux. Paketet innehåller Debians versioner av adb och fastboot. Installera den hämtade deb-filen med sudo apt install ./rm-partition-reset_1.0.3_amd64.deb, med filnamnet för datorns arkitektur. Apt installerar även bibliotek, Python, Tk och USB-regler som paketet behöver. Starta sedan rm-partition-reset från menyn eller terminalen.
 
-Flaggan --check-tools visar versionerna utan att kontakta telefonen. Flaggan --scan kontrollerar utan att radera. Flaggan --diagnose-usb visar fastboot- och USB-status utan att ändra telefonen. Flaggan --erase kräver en interaktiv bekräftelse. Den valfria flaggan --fastboot används vid utveckling.
+Flaggan --check-tools visar versionerna utan att kontakta telefonen. Flaggan --scan kontrollerar utan att radera. Flaggan --diagnose-usb visar fastboot- och USB-status utan att ändra telefonen. Flaggan --erase kräver en interaktiv bekräftelse. Flaggan --unlock-then-erase begär stödd upplåsning efter separat bekräftelse och kräver sedan en ny bekräftelse före radering. Den valfria flaggan --fastboot används vid utveckling.
 
 Bygg paketet på Debian 13 med python3 packaging/build_deb.py. Byggmiljön behöver adb, fastboot, dpkg-dev och Python 3. GitHub Actions bygger och testar paketet för amd64 och arm64.
 
-Säkerhetskopiera telefonen först. Anslut endast den avsedda telefonen i fastboot-läge. Radering kan orsaka startproblem och motsvarar inte alltid tillverkarens fullständiga fabriksåterställning. Appen låser inte upp bootloadern och startar inte om telefonen.
+Säkerhetskopiera telefonen först. Anslut endast den avsedda telefonen i fastboot-läge. Radering kan orsaka startproblem och motsvarar inte alltid tillverkarens fullständiga fabriksåterställning. RM startar inte själv om telefonen och skickar inga omstartskommandon. Telefonens egen upplåsning kan starta om den.
 
 Efter ett avbrott kan användaren kontrollera telefonen igen och fortsätta med de återstående partitionerna. Knappen Vänta på telefon och terminalvalet VÄNTA upprepar endast läsningar tills telefonen hittas eller väntan avbryts. Vid behov kan användaren själv byta mellan bootloaderns fastboot och fastbootd om telefonen stöder det. Appen kontrollerar serienummer, produkt och återstående partitionsstorlekar före fortsatt radering. Försökets status finns bara medan appen körs.
 

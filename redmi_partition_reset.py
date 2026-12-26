@@ -161,6 +161,11 @@ class Fastboot:
                 shell=False,
             )
         except subprocess.TimeoutExpired as exc:
+            if args[-2:] == ["flashing", "unlock"]:
+                raise CommandTimeout(
+                    "Upplåsningen svarade inte i tid och kan ha påbörjats. "
+                    "Kontrollera låsstatus innan något nytt försök."
+                ) from exc
             if "erase" not in args:
                 raise CommandTimeout("Fastboot svarade inte i tid vid läsning.") from exc
             raise CommandTimeout(
@@ -376,6 +381,73 @@ class Fastboot:
         self.check_device(progress.expected, current, allow_mode_change=True)
         return current
 
+    def unlock_ability(self, info: DeviceInfo) -> int | None:
+        """Läs Androids upplåsningsbesked. Ingen upplåsning görs här."""
+        if info.lock_state != "låst" or info.mode == "fastbootd":
+            raise AppError("Upplåsning kräver låst bootloader i bootloaderns fastboot-läge.")
+        result = self.read(["-s", info.serial, "flashing", "get_unlock_ability"])
+        output = self.output(result)
+        if result.returncode or FAILURE.search(output):
+            if UNSUPPORTED.search(output):
+                return None
+            raise AppError("Telefonens upplåsningsbesked kunde inte läsas. " + self.error_detail(output))
+        values = set(re.findall(
+            r"^[ \t]*(?:\(bootloader\)[ \t]*)?(?:get_unlock_ability:[ \t]*)?([01])[ \t\r]*$",
+            output, re.MULTILINE | re.IGNORECASE,
+        ))
+        return int(values.pop()) if len(values) == 1 else None
+
+    def unlock(self, expected: DeviceInfo, notify) -> None:
+        """Anropas efter separat bekräftelse av upplåsning och dess följder."""
+        if expected.lock_state != "låst":
+            raise AppError("Telefonen har ingen verifierad låst bootloader.")
+        current = self.inspect()
+        self.check_device(expected, current)
+        if self.unlock_ability(current) == 0:
+            raise AppError("Telefonen rapporterar att standardupplåsning inte är tillåten.")
+        notify("Skickar upplåsningsbegäran. Bekräfta på telefonen om den frågar.")
+        try:
+            result = self.run(["-s", expected.serial, "flashing", "unlock"], timeout=300)
+            output = self.output(result)
+            if result.returncode or FAILURE.search(output):
+                raise AppError(self.error_detail(output))
+        except AppError as exc:
+            raise AppError(
+                "Upplåsningen kunde inte bekräftas. Den kan ha påbörjats. "
+                f"Kontrollera låsstatus innan ett nytt försök. {exc}"
+            ) from exc
+        notify("Upplåsningskommandot svarade. Kontrollerar telefonens nya låsstatus.")
+
+    @staticmethod
+    def check_unlocked_device(expected: DeviceInfo, current: DeviceInfo) -> None:
+        sizes = dict(current.sizes)
+        if (
+            current.serial != expected.serial or current.product != expected.product
+            or current.lock_state != "upplåst"
+            or any(size is not None and sizes.get(name) != size for name, size in expected.sizes)
+        ):
+            raise AppError("Samma telefon har ännu inte verifierats som upplåst.")
+
+    def wait_for_unlocked(self, expected: DeviceInfo, cancel, notify) -> DeviceInfo | None:
+        """Vänta på verifierad upplåsning utan att skicka fler ändringskommandon."""
+        self._wait_cancel = cancel
+        previous = None
+        try:
+            while not cancel.is_set():
+                try:
+                    current = self.inspect()
+                    self.check_unlocked_device(expected, current)
+                    return None if cancel.is_set() else current
+                except AppError as exc:
+                    message = str(exc)
+                    if message != previous:
+                        notify(message)
+                        previous = message
+                cancel.wait(2)
+            return None
+        finally:
+            self._wait_cancel = None
+
     def wait_for_device(self, progress: EraseProgress | None, cancel, notify) -> DeviceInfo | None:
         """Vänta med enbart läsningar tills rätt telefon kan kontrolleras eller väntan avbryts."""
         self._wait_cancel = cancel
@@ -519,6 +591,27 @@ def run_cli(args: argparse.Namespace) -> int:
             return 0
         if not sys.stdin.isatty():
             raise AppError("Radering kräver en interaktiv terminal.")
+        if getattr(args, "unlock_then_erase", False) and info.lock_state != "upplåst":
+            ability = tool.unlock_ability(info)
+            if ability == 0:
+                raise AppError("Telefonen rapporterar att standardupplåsning inte är tillåten.")
+            if ability is None:
+                print("Telefonen visar inget entydigt upplåsningsbesked. Den kan neka begäran.")
+            print(
+                "Upplåsning kan återställa hela telefonen, starta om den och lämna "
+                "bootloadern upplåst. Säkerhetskopiera först."
+            )
+            phrase = f"LÅS UPP OCH RADERA {info.serial}"
+            if input(f"Skriv exakt {phrase} för att begära upplåsning. ") != phrase:
+                print("Avbrutet. Ingen upplåsning begärdes.")
+                return 1
+            unlock_started = True
+            tool.unlock(info, print)
+            print("Väntar på samma telefon med verifierad upplåsning. Avbryt med Ctrl+C.")
+            info = tool.wait_for_unlocked(info, threading.Event(), print)
+            if info is None:
+                return 1
+            print(describe(info))
         print("Alla data i de två partitionerna kan gå förlorade permanent.")
         phrase = f"RADERA {info.serial}"
         if input(f"Skriv exakt {phrase} för att fortsätta. ") != phrase:
@@ -564,13 +657,15 @@ def run_cli(args: argparse.Namespace) -> int:
         print(f"Avbrutet. {exc}", file=sys.stderr)
         if "progress" in locals():
             print(describe_progress(progress), file=sys.stderr)
+        if "unlock_started" in locals():
+            print("Upplåsningen kan ha påbörjats. Kontrollera telefonens låsstatus.", file=sys.stderr)
         return 1
 
 
 def run_gui(initial_path: str) -> int:
     try:
         import tkinter as tk
-        from tkinter import messagebox, ttk
+        from tkinter import messagebox, simpledialog, ttk
     except ImportError:
         print("Tkinter saknas. Använd --scan eller --erase i en terminal.", file=sys.stderr)
         return 1
@@ -623,8 +718,12 @@ def run_gui(initial_path: str) -> int:
     )
     confirm_entry = ttk.Entry(frame, textvariable=confirmation)
     confirm_entry.grid(row=6, column=0, sticky="ew")
-    erase_button = ttk.Button(frame, text="Radera båda partitionerna", command=lambda: erase())
-    erase_button.grid(row=7, column=0, sticky="w", pady=10)
+    erase_row = ttk.Frame(frame)
+    erase_row.grid(row=7, column=0, sticky="w", pady=10)
+    erase_button = ttk.Button(erase_row, text="Radera båda partitionerna", command=lambda: erase())
+    erase_button.pack(side="left")
+    unlock_button = ttk.Button(erase_row, text="Lås upp och radera", command=lambda: request_unlock())
+    unlock_button.pack(side="left", padx=(8, 0))
     log_frame = ttk.Frame(frame)
     log_frame.grid(row=8, column=0, sticky="nsew")
     log_frame.columnconfigure(0, weight=1)
@@ -656,6 +755,10 @@ def run_gui(initial_path: str) -> int:
         can_erase = info and not busy and confirmation.get() == f"{verb} {info.serial}"
         erase_button.configure(text="Fortsätt radering" if state["progress"] else "Radera båda partitionerna")
         erase_button.configure(state="normal" if can_erase else "disabled")
+        unlock_button.configure(
+            state="normal" if info and info.lock_state == "låst" and not busy and not state["progress"]
+            else "disabled"
+        )
 
     def invalidate(*_):
         state["info"] = None
@@ -779,6 +882,41 @@ def run_gui(initial_path: str) -> int:
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def request_unlock():
+        info, tool = state["info"], state["tool"]
+        if state["busy"] or state["progress"] or not info or info.lock_state != "låst":
+            return
+        state["busy"] = True
+        status.set("Kontrollerar stöd för officiell upplåsning …")
+        update_controls()
+
+        def worker():
+            try:
+                events.put(("unlock_check", (tool, info, tool.unlock_ability(info))))
+            except Exception as exc:
+                events.put(("error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def start_unlock(tool, info):
+        wait_cancel.clear()
+        state["busy"] = True
+        status.set("Upplåsning begärs. Kontrollera telefonens skärm.")
+        update_controls()
+
+        def worker():
+            try:
+                tool.unlock(info, lambda line: events.put(("log", line)))
+                events.put(("unlock_wait", None))
+                current = tool.wait_for_unlocked(
+                    info, wait_cancel, lambda line: events.put(("wait_status", line))
+                )
+                events.put(("unlock_ready", (tool, current)) if current else ("unlock_cancelled", None))
+            except Exception as exc:
+                events.put(("unlock_error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def discard():
         progress = state["progress"]
         if state["busy"] or not progress:
@@ -806,6 +944,11 @@ def run_gui(initial_path: str) -> int:
                 if kind == "wait_status":
                     status.set("Väntar på rätt telefon. " + value)
                     continue
+                if kind == "unlock_wait":
+                    state["waiting"] = True
+                    status.set("Väntar på samma telefon med verifierad upplåsning.")
+                    update_controls()
+                    continue
                 state["busy"] = False
                 state["waiting"] = False
                 if kind in ("scan_ok", "wait_ok"):
@@ -823,6 +966,39 @@ def run_gui(initial_path: str) -> int:
                 elif kind == "wait_cancelled":
                     invalidate()
                     status.set("Väntan avbröts. Inga raderingskommandon skickades under väntan.")
+                elif kind == "unlock_check":
+                    tool, info, ability = value
+                    if ability == 0:
+                        status.set("Telefonen rapporterar att standardupplåsning inte är tillåten.")
+                        log_line("Ingen upplåsning begärdes. Xiaomi kan kräva egen kontoauktorisering.")
+                    else:
+                        phrase = f"LÅS UPP OCH RADERA {info.serial}"
+                        ability_note = (
+                            "Telefonen visar inget entydigt upplåsningsbesked och kan neka begäran.\n\n"
+                            if ability is None else ""
+                        )
+                        answer = simpledialog.askstring(
+                            "Bekräfta upplåsning",
+                            ability_note + "Upplåsning kan radera hela telefonen, starta om den och lämna "
+                            "bootloadern upplåst. Säkerhetskopiera först. Telefonen kan kräva "
+                            f"fysisk bekräftelse.\n\nSkriv exakt {phrase} för att fortsätta.",
+                            parent=root,
+                        )
+                        if answer == phrase:
+                            start_unlock(tool, info)
+                        else:
+                            status.set("Upplåsningen avbröts. Inget upplåsningskommando skickades.")
+                elif kind == "unlock_ready":
+                    state["tool"], state["info"] = value
+                    info = state["info"]
+                    status.set(describe(info) + f"\nSkriv RADERA {info.serial}")
+                    log_line("Upplåsningen verifierades. Bekräfta separat före partitionsradering.")
+                elif kind in ("unlock_error", "unlock_cancelled"):
+                    invalidate()
+                    status.set("Upplåsningen är inte verifierad. Kontrollera telefonens låsstatus.")
+                    detail = value if kind == "unlock_error" else "Upplåsningen kan ha påbörjats."
+                    log_line(detail)
+                    messagebox.showwarning("Kontrollera låsstatus", detail)
                 elif kind == "diagnose_ok":
                     invalidate()
                     status.set("USB-diagnosen är klar. Se loggen för detaljer.")
@@ -873,6 +1049,10 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--scan", action="store_true", help="Kontrollera utan att radera.")
     mode.add_argument("--erase", action="store_true", help="Radera med bekräftelse i terminalen.")
+    mode.add_argument(
+        "--unlock-then-erase", action="store_true",
+        help="Begär stödd upplåsning efter bekräftelse och kontrollera sedan före radering.",
+    )
     mode.add_argument("--check-tools", action="store_true", help="Kontrollera inbyggda verktyg utan telefon.")
     mode.add_argument("--diagnose-usb", action="store_true", help="Läs USB- och fastboot-status utan radering.")
     args = parser.parse_args()
@@ -885,7 +1065,7 @@ def main() -> int:
         except AppError as exc:
             print(str(exc), file=sys.stderr)
             return 1
-    if args.scan or args.erase:
+    if args.scan or args.erase or args.unlock_then_erase:
         return run_cli(args)
     return run_gui(args.fastboot)
 

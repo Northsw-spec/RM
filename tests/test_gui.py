@@ -23,6 +23,74 @@ def destroy_test_root(root):
 
 @unittest.skipUnless(tk is not None and os.environ.get("DISPLAY"), "Grafisk X11-miljö saknas")
 class GuiTests(unittest.TestCase):
+    def test_graphical_supported_unlock_then_separate_erase(self):
+        with simulated_phone(
+            shutil.which("fastboot"), locked=True, unlock_ability=1
+        ) as (shim, storage):
+            root = tk.Tk()
+            errors = []
+            phase = 0
+            deadline = time.monotonic() + 120
+
+            def widgets(parent):
+                for child in parent.winfo_children():
+                    yield child
+                    yield from widgets(child)
+
+            def button(label):
+                return next(
+                    item for item in widgets(root)
+                    if isinstance(item, ttk.Button) and str(item.cget("text")) == label
+                )
+
+            def fail_dialog(title, message):
+                errors.append(f"{title}: {message}")
+                destroy_test_root(root)
+
+            def drive():
+                nonlocal phase
+                try:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError(f"Upplåsningstestet fastnade i steg {phase}")
+                    entry = next(item for item in widgets(root) if isinstance(item, ttk.Entry))
+                    log = next(item for item in widgets(root) if isinstance(item, tk.Text))
+                    text = log.get("1.0", "end")
+                    if phase == 0:
+                        button("Kontrollera telefon").invoke()
+                        phase = 1
+                    elif phase == 1 and button("Lås upp och radera").instate(["!disabled"]):
+                        button("Lås upp och radera").invoke()
+                        phase = 2
+                    elif phase == 2 and "Upplåsningen verifierades" in text:
+                        self.assertTrue((storage / "unlock.log").is_file())
+                        self.assertFalse((storage / "erases.log").exists())
+                        self.assertTrue(entry.instate(["!disabled"]))
+                        entry.insert(0, f"RADERA {SERIAL}")
+                        button("Radera båda partitionerna").invoke()
+                        phase = 3
+                    elif phase == 3 and "Raderingen bekräftades" in text:
+                        phase = 4
+                        destroy_test_root(root)
+                        return
+                    root.after(30, drive)
+                except Exception as exc:
+                    errors.append(repr(exc))
+                    destroy_test_root(root)
+
+            root.after(30, drive)
+            with patch("tkinter.Tk", return_value=root), patch(
+                "tkinter.simpledialog.askstring", return_value=f"LÅS UPP OCH RADERA {SERIAL}"
+            ) as unlock_confirm, patch("tkinter.messagebox.askyesno", return_value=True) as erase_confirm, patch(
+                "tkinter.messagebox.showerror", side_effect=fail_dialog
+            ), patch("tkinter.messagebox.showwarning", side_effect=fail_dialog):
+                self.assertEqual(run_gui(str(shim)), 0)
+            self.assertEqual(errors, [])
+            self.assertEqual(phase, 4)
+            unlock_confirm.assert_called_once()
+            erase_confirm.assert_called_once()
+            self.assertEqual((storage / "erases.log").read_text().splitlines(), ["userdata", "metadata"])
+            self.assertEqual((storage / "boot.img").read_bytes(), b"\x03" * 4096)
+
     def test_graphical_locked_phone_diagnosis_confirmation_and_erase(self):
         with simulated_phone(
             shutil.which("fastboot"), locked=True, allow_locked_erase=True
