@@ -15,6 +15,12 @@ from redmi_partition_reset import Fastboot, run_gui
 from virtual_phone import SERIAL, simulated_phone
 
 
+def destroy_test_root(root):
+    for timer in root.tk.splitlist(root.tk.call("after", "info")):
+        root.after_cancel(timer)
+    root.destroy()
+
+
 @unittest.skipUnless(tk is not None and os.environ.get("DISPLAY"), "Grafisk X11-miljö saknas")
 class GuiTests(unittest.TestCase):
     def test_graphical_diagnosis_scan_confirmation_and_erase(self):
@@ -37,11 +43,11 @@ class GuiTests(unittest.TestCase):
 
             def fail_dialog(title, message):
                 errors.append(f"{title}: {message}")
-                root.destroy()
+                destroy_test_root(root)
 
             def callback_error(exc_type, exc_value, traceback):
                 errors.append(f"{exc_type.__name__}: {exc_value}")
-                root.destroy()
+                destroy_test_root(root)
 
             def drive():
                 nonlocal phase
@@ -50,7 +56,10 @@ class GuiTests(unittest.TestCase):
                         raise TimeoutError(f"Gränssnittstestet fastnade i steg {phase}")
                     log = next(item for item in widgets(root) if isinstance(item, tk.Text))
                     text = log.get("1.0", "end")
-                    erase = widget_with_text(ttk.Button, "Radera båda partitionerna")
+                    erase = next(
+                        item for item in widgets(root) if isinstance(item, ttk.Button)
+                        and str(item.cget("text")) in ("Radera båda partitionerna", "Fortsätt radering")
+                    )
                     if phase == 0:
                         self.assertTrue(erase.instate(["disabled"]))
                         widget_with_text(ttk.Button, "USB-diagnos").invoke()
@@ -70,12 +79,12 @@ class GuiTests(unittest.TestCase):
                             phase = 3
                     elif phase == 3 and "Raderingen bekräftades" in text:
                         phase = 4
-                        root.destroy()
+                        destroy_test_root(root)
                         return
                     root.after(30, drive)
                 except Exception as exc:
                     errors.append(repr(exc))
-                    root.destroy()
+                    destroy_test_root(root)
 
             root.report_callback_exception = callback_error
             root.after(30, drive)
@@ -142,12 +151,12 @@ class GuiTests(unittest.TestCase):
                         phase = 4
                     elif phase == 4 and "Raderingen bekräftades" in log.get("1.0", "end"):
                         phase = 5
-                        root.destroy()
+                        destroy_test_root(root)
                         return
                     root.after(30, drive)
                 except Exception as exc:
                     errors.append(repr(exc))
-                    root.destroy()
+                    destroy_test_root(root)
 
             root.after(30, drive)
             with patch("tkinter.Tk", return_value=root), patch.object(Fastboot, "run", run), patch(

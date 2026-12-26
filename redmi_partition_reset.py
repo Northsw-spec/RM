@@ -763,7 +763,10 @@ def run_gui(initial_path: str) -> int:
             invalidate()
             log_line("Försöket avslutades av användaren.")
 
+    poll_id = None
+
     def poll():
+        nonlocal poll_id
         try:
             while True:
                 kind, value = events.get_nowait()
@@ -814,18 +817,20 @@ def run_gui(initial_path: str) -> int:
                 update_controls()
         except queue.Empty:
             pass
-        root.after(100, poll)
+        poll_id = root.after(100, poll)
 
     def close():
         if state["busy"]:
             messagebox.showinfo("Arbete pågår", "Vänta tills fastboot har svarat.")
         else:
+            if poll_id is not None:
+                root.after_cancel(poll_id)
             root.destroy()
 
     confirmation.trace_add("write", lambda *_: update_controls())
     root.protocol("WM_DELETE_WINDOW", close)
     update_controls()
-    root.after(100, poll)
+    poll_id = root.after(100, poll)
     root.mainloop()
     return 0
 
