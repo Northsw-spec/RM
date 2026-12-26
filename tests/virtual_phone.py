@@ -1,0 +1,161 @@
+"""Filbaserad testtelefon. Alla ändringar begränsas till en tillfällig katalog."""
+
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import socketserver
+import struct
+import sys
+import tempfile
+import threading
+from unittest.mock import patch
+
+
+SERIAL = "SIMULATED123"
+PARTITIONS = ("userdata", "metadata", "boot")
+MARKER = ".rm-test-phone"
+
+
+def create_phone(root):
+    root = Path(root)
+    root.mkdir(parents=True, exist_ok=True)
+    (root / MARKER).write_text("Endast testdata\n")
+    for index, name in enumerate(PARTITIONS, start=1):
+        (root / f"{name}.img").write_bytes(bytes([index]) * 4096)
+    return root
+
+
+class VirtualPhone:
+    def __init__(self, root):
+        self.root = Path(root).resolve()
+        if not (self.root / MARKER).is_file():
+            raise ValueError("Testtelefonens markör saknas.")
+        self.lock = threading.Lock()
+
+    def command(self, command):
+        with self.lock:
+            if command.startswith("getvar:"):
+                name = command.removeprefix("getvar:")
+                values = {
+                    "product": "redmi_test",
+                    "serialno": SERIAL,
+                    "version": "0.4",
+                    "unlocked": "yes",
+                    "snapshot-update-status": "none",
+                    "is-userspace": "no",
+                }
+                for partition in PARTITIONS:
+                    values[f"has-slot:{partition}"] = "no"
+                    values[f"partition-type:{partition}"] = "ext4"
+                    values[f"partition-size:{partition}"] = hex(
+                        (self.root / f"{partition}.img").stat().st_size
+                    )
+                return ("OKAY" + values[name]).encode() if name in values else b"FAILunknown variable"
+            if command.startswith("erase:"):
+                name = command.removeprefix("erase:")
+                if name not in ("userdata", "metadata"):
+                    return b"FAILpartition not allowed in test"
+                path = self.root / f"{name}.img"
+                path.write_bytes(b"\xff" * path.stat().st_size)
+                with (self.root / "erases.log").open("a") as log:
+                    log.write(name + "\n")
+                return b"OKAY"
+            return b"FAILunsupported command"
+
+
+def read_exact(connection, count):
+    chunks = bytearray()
+    while len(chunks) < count:
+        part = connection.recv(count - len(chunks))
+        if not part:
+            raise EOFError
+        chunks.extend(part)
+    return bytes(chunks)
+
+
+class FastbootHandler(socketserver.BaseRequestHandler):
+    def handle(self):
+        self.request.settimeout(10)
+        try:
+            self.request.sendall(b"FB01")
+            if read_exact(self.request, 4) != b"FB01":
+                return
+            while True:
+                size = struct.unpack(">Q", read_exact(self.request, 8))[0]
+                if size > 4096:
+                    return
+                command = read_exact(self.request, size).decode("ascii")
+                response = self.server.phone.command(command)
+                self.request.sendall(struct.pack(">Q", len(response)) + response)
+        except (EOFError, OSError, UnicodeError):
+            return
+
+
+class FastbootServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(self, phone):
+        self.phone = phone
+        super().__init__(("127.0.0.1", 0), FastbootHandler)
+
+
+def shim_main():
+    """Simulera USB-upptäckt och använd vid behov riktig fastboot över loopback."""
+    args = sys.argv[1:]
+    if args in (["devices"], ["devices", "-l"]):
+        print(f"{SERIAL}\tfastboot")
+        return 0
+    if len(args) < 3 or args[:2] != ["-s", SERIAL]:
+        print("FAILED (invalid test command)", file=sys.stderr)
+        return 1
+    real = os.environ.get("RM_TEST_REAL_FASTBOOT")
+    port = os.environ.get("RM_TEST_PORT")
+    if real and port:
+        os.execv(real, [real, "-s", f"tcp:127.0.0.1:{port}", *args[2:]])
+    response = VirtualPhone(os.environ["RM_TEST_PHONE_DIR"]).command(":".join(args[2:]))
+    if response.startswith(b"FAIL"):
+        print(f"FAILED (remote: '{response[4:].decode()}')", file=sys.stderr)
+        return 1
+    if args[2] == "getvar":
+        print(f"{args[3]}: {response[4:].decode()}", file=sys.stderr)
+    elif args[2] == "erase":
+        print(f"Erasing '{args[3]}' OKAY [ 0.1s]", file=sys.stderr)
+    else:
+        return 1
+    return 0
+
+
+@contextmanager
+def simulated_phone(real_fastboot=None):
+    """Skapa en isolerad telefon och en temporär fastboot-ersättare."""
+    with tempfile.TemporaryDirectory(prefix="rm-test-phone-") as directory:
+        root = Path(directory)
+        storage = create_phone(root / "storage")
+        shim = root / "fastboot"
+        shim.write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
+            "from virtual_phone import shim_main\n"
+            "sys.exit(shim_main())\n"
+        )
+        shim.chmod(0o755)
+        server = FastbootServer(VirtualPhone(storage)) if real_fastboot else None
+        thread = None
+        if server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+        env = {
+            "RM_TEST_PHONE_DIR": str(storage),
+            "RM_TEST_REAL_FASTBOOT": real_fastboot or "",
+            "RM_TEST_PORT": str(server.server_address[1]) if server else "",
+        }
+        try:
+            with patch.dict(os.environ, env):
+                yield shim, storage
+        finally:
+            if server:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)

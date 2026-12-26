@@ -33,6 +33,43 @@ class DeviceInfo:
     warnings: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class UsbCandidate:
+    usb_id: str
+    node: str
+    writable: bool | None
+
+
+def probe_usb(
+    sysfs: Path = Path("/sys/bus/usb/devices"),
+    devfs: Path = Path("/dev/bus/usb"),
+) -> list[UsbCandidate] | None:
+    """Läs möjliga fastboot-gränssnitt från Linux sysfs utan att ändra enheter."""
+    if not sysfs.is_dir():
+        return None
+    candidates = []
+    for interface in sorted(sysfs.glob("*:*")):
+        try:
+            codes = tuple(
+                (interface / field).read_text().strip().lower()
+                for field in ("bInterfaceClass", "bInterfaceSubClass", "bInterfaceProtocol")
+            )
+            if codes != ("ff", "42", "03"):
+                continue
+            device = sysfs / interface.name.split(":", 1)[0]
+            vendor = (device / "idVendor").read_text().strip().lower()
+            product = (device / "idProduct").read_text().strip().lower()
+            bus = int((device / "busnum").read_text().strip())
+            number = int((device / "devnum").read_text().strip())
+            node = devfs / f"{bus:03d}" / f"{number:03d}"
+            writable = os.access(node, os.R_OK | os.W_OK) if node.exists() else None
+            candidates.append(UsbCandidate(f"{vendor}:{product}", str(node), writable))
+        except (OSError, ValueError):
+            # USB-enheten kan ha kopplats ur medan sysfs lästes.
+            continue
+    return candidates
+
+
 def resolve_tool(name: str, override: str = "") -> str:
     """Använd paketets verktyg om ingen sökväg uttryckligen angivits."""
     if name not in ("adb", "fastboot"):
@@ -116,6 +153,40 @@ class Fastboot:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]*", serials[0]):
             raise AppError("Enhetens serienummer har ett format som verktyget inte stöder.")
         return serials[0]
+
+    def diagnose_usb(self) -> str:
+        """Läs fastboots enhetslista och Linux USB-status utan radering."""
+        result = self.run(["devices", "-l"])
+        output = self.output(result)
+        lines = [
+            line for line in result.stdout.splitlines()
+            if re.match(r"^\S+[ \t]+fastboot(?:[ \t]|$)", line)
+        ]
+        report = ["USB-diagnos", f"Fastboot hittade {len(lines)} enhet(er)."]
+        report.extend(lines)
+        candidates = probe_usb()
+        if candidates is None:
+            report.append("Linux USB-information är inte tillgänglig i denna miljö.")
+        elif not candidates:
+            report.append("Inga USB-gränssnitt med standardkoden för fastboot hittades.")
+        else:
+            for candidate in candidates:
+                access = {
+                    True: "läsning och skrivning tillåtna",
+                    False: "saknar läs- eller skrivrättighet",
+                    None: "USB-enhetsfilen saknas",
+                }[candidate.writable]
+                report.append(f"USB {candidate.usb_id}, {candidate.node} – {access}.")
+        if result.returncode or FAILURE.search(output) or "no permissions" in output.lower():
+            report.append("Fastboot rapporterade ett fel. " + self.error_detail(output))
+        if len(lines) != 1 or any(c.writable is False for c in candidates or []):
+            report.append(
+                "Kontrollera fastboot-läge, USB-datakabel och USB-port. "
+                "Kontrollera att android-udev-rules är installerat och anslut sedan kabeln igen. "
+                "I en virtuell maskin måste USB-enheten vara ansluten till gästen."
+            )
+        report.append("Diagnosen ändrar inga telefonpartitioner.")
+        return "\n".join(report)
 
     def getvar(self, serial: str, name: str, optional: bool = False) -> str | None:
         result = self.run(["-s", serial, "getvar", name])
@@ -286,8 +357,12 @@ def run_gui(initial_path: str) -> int:
     confirmation = tk.StringVar()
     status = tk.StringVar(value="Ingen enhet kontrollerad.")
 
-    scan_button = ttk.Button(frame, text="Kontrollera telefon", command=lambda: scan())
-    scan_button.grid(row=3, column=0, sticky="w", pady=12)
+    action_row = ttk.Frame(frame)
+    action_row.grid(row=3, column=0, sticky="w", pady=12)
+    scan_button = ttk.Button(action_row, text="Kontrollera telefon", command=lambda: scan())
+    scan_button.pack(side="left")
+    diagnostic_button = ttk.Button(action_row, text="USB-diagnos", command=lambda: diagnose())
+    diagnostic_button.pack(side="left", padx=(8, 0))
     ttk.Label(frame, textvariable=status, justify="left", wraplength=570).grid(
         row=4, column=0, sticky="w"
     )
@@ -298,8 +373,15 @@ def run_gui(initial_path: str) -> int:
     confirm_entry.grid(row=6, column=0, sticky="ew")
     erase_button = ttk.Button(frame, text="Radera båda partitionerna", command=lambda: erase())
     erase_button.grid(row=7, column=0, sticky="w", pady=10)
-    log = tk.Text(frame, height=8, wrap="word", state="disabled")
-    log.grid(row=8, column=0, sticky="nsew")
+    log_frame = ttk.Frame(frame)
+    log_frame.grid(row=8, column=0, sticky="nsew")
+    log_frame.columnconfigure(0, weight=1)
+    log_frame.rowconfigure(0, weight=1)
+    log = tk.Text(log_frame, height=8, wrap="word", state="disabled")
+    log.grid(row=0, column=0, sticky="nsew")
+    log_scroll = ttk.Scrollbar(log_frame, orient="vertical", command=log.yview)
+    log_scroll.grid(row=0, column=1, sticky="ns")
+    log.configure(yscrollcommand=log_scroll.set)
 
     def log_line(message):
         log.configure(state="normal")
@@ -310,6 +392,7 @@ def run_gui(initial_path: str) -> int:
     def update_controls():
         busy = state["busy"]
         scan_button.configure(state="disabled" if busy else "normal")
+        diagnostic_button.configure(state="disabled" if busy else "normal")
         info = state["info"]
         confirm_entry.configure(state="normal" if info and not busy else "disabled")
         can_erase = info and not busy and confirmation.get() == f"RADERA {info.serial}"
@@ -338,6 +421,27 @@ def run_gui(initial_path: str) -> int:
         def worker():
             try:
                 events.put(("scan_ok", (tool, tool.inspect())))
+            except Exception as exc:
+                events.put(("error", str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def diagnose():
+        if state["busy"]:
+            return
+        invalidate()
+        try:
+            tool = Fastboot(resolve_fastboot(initial_path))
+        except AppError as exc:
+            status.set(str(exc))
+            return
+        state["busy"] = True
+        status.set("Kontrollerar USB …")
+        update_controls()
+
+        def worker():
+            try:
+                events.put(("diagnose_ok", tool.diagnose_usb()))
             except Exception as exc:
                 events.put(("error", str(exc)))
 
@@ -380,13 +484,17 @@ def run_gui(initial_path: str) -> int:
                     info = state["info"]
                     status.set(describe(info) + f"\nSkriv RADERA {info.serial}")
                     log_line("Telefonen kontrollerades. Inga data ändrades.")
+                elif kind == "diagnose_ok":
+                    invalidate()
+                    status.set("USB-diagnosen är klar. Se loggen för detaljer.")
+                    log_line(value)
                 elif kind == "erase_ok":
                     invalidate()
                     status.set(value)
                     log_line(value)
                 else:
                     invalidate()
-                    status.set(value)
+                    status.set("Åtgärden avbröts. Se loggen för detaljer.")
                     log_line(value)
                     messagebox.showerror("Åtgärden avbröts", value)
                 update_controls()
@@ -417,9 +525,17 @@ def main() -> int:
     mode.add_argument("--scan", action="store_true", help="Kontrollera utan att radera.")
     mode.add_argument("--erase", action="store_true", help="Radera med bekräftelse i terminalen.")
     mode.add_argument("--check-tools", action="store_true", help="Kontrollera inbyggda verktyg utan telefon.")
+    mode.add_argument("--diagnose-usb", action="store_true", help="Läs USB- och fastboot-status utan radering.")
     args = parser.parse_args()
     if args.check_tools:
         return check_tools(args.fastboot)
+    if args.diagnose_usb:
+        try:
+            print(Fastboot(resolve_fastboot(args.fastboot)).diagnose_usb())
+            return 0
+        except AppError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
     if args.scan or args.erase:
         return run_cli(args)
     return run_gui(args.fastboot)

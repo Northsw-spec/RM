@@ -46,6 +46,7 @@ jobs:
 
   package:
     name: Debian 13 – ${{ matrix.arch }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -61,7 +62,8 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            python3 python3-tk adb fastboot dpkg-dev binutils git ca-certificates
+            python3 python3-tk adb fastboot dpkg-dev binutils git ca-certificates \
+            xvfb xauth xfonts-base
       - name: Hämta källkod
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -69,7 +71,7 @@ jobs:
       - name: Bygg och installera paketet
         run: |
           set -eu
-          python3 -m unittest discover -s tests -v
+          xvfb-run -a python3 -m unittest discover -s tests -v
           python3 packaging/build_deb.py
           test "$(dpkg-deb -f dist/*.deb Architecture)" = "${{ matrix.arch }}"
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$PWD"/dist/*.deb

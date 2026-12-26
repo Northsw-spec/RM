@@ -26,10 +26,10 @@ Testa utan fysisk telefon med en simulerad fastboot-miljö. Påstå aldrig att e
 
 Appen levereras som ett Debian 13-paket. Paketet innehåller Debians versioner av adb och fastboot. Installera den hämtade deb-filen med sudo apt install ./rm-partition-reset_1.0.0_amd64.deb, med filnamnet för datorns arkitektur. Apt installerar även bibliotek, Python, Tk och USB-regler som paketet behöver. Starta sedan rm-partition-reset från menyn eller terminalen.
 
-Flaggan --check-tools visar versionerna utan att kontakta telefonen. Flaggan --scan kontrollerar utan att radera. Flaggan --erase kräver en interaktiv bekräftelse. Den valfria flaggan --fastboot används vid utveckling.
+Flaggan --check-tools visar versionerna utan att kontakta telefonen. Flaggan --scan kontrollerar utan att radera. Flaggan --diagnose-usb visar fastboot- och USB-status utan att ändra telefonen. Flaggan --erase kräver en interaktiv bekräftelse. Den valfria flaggan --fastboot används vid utveckling.
 
 Bygg paketet på Debian 13 med python3 packaging/build_deb.py. Byggmiljön behöver adb, fastboot, dpkg-dev och Python 3. GitHub Actions bygger och testar paketet för amd64 och arm64.
 
 Säkerhetskopiera telefonen först. Anslut endast den avsedda telefonen i fastboot-läge. Radering kan orsaka startproblem och motsvarar inte alltid tillverkarens fullständiga fabriksåterställning. Appen låser inte upp bootloadern och startar inte om telefonen.
 
-Kör python3 -m unittest discover -s tests -v före merge. GitHub Actions kontrollerar tester, Debian-paket och arbetsflödets gren- och pull request-villkor före automatisk merge.
+Kör python3 -m unittest discover -s tests -v före merge. GitHub Actions kör även gränssnittstestet med Xvfb och testar Debians fastboot mot en filbaserad testtelefon över lokal TCP. Testerna verifierar att endast userdata och metadata ändras. De verifierar inte en fysisk USB-anslutning eller en verklig telefon. GitHub Actions kontrollerar tester, Debian-paket och arbetsflödets gren- och pull request-villkor före automatisk merge.
