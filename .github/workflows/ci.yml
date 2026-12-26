@@ -67,4 +67,4 @@ jobs:
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" |
             jq -e --argjson number "$PR_NUMBER" --arg head "$HEAD_REF" \
               '[.[][]] | length == 1 and .[0].number == $number and .[0].head.ref == $head and .[0].base.ref == "main"' >/dev/null
-          gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --auto --squash --match-head-commit "$HEAD_SHA"
+          gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --auto --squash --delete-branch --match-head-commit "$HEAD_SHA"
