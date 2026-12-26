@@ -1,0 +1,185 @@
+import subprocess
+import unittest
+
+from redmi_partition_reset import AppError, Fastboot, PARTITIONS
+
+
+class SimulatedFastboot(Fastboot):
+    """Simulerar endast de fastboot-kommandon som appen använder."""
+
+    def __init__(self):
+        super().__init__("simulated")
+        self.serials = ["TEST123"]
+        self.variables = {
+            "product": "redmi_test",
+            "unlocked": "yes",
+            "snapshot-update-status": "none",
+            "has-slot:userdata": "no",
+            "has-slot:metadata": "no",
+            "partition-size:userdata": "0x100000000",
+            "partition-size:metadata": "0x1000000",
+        }
+        self.calls = []
+        self.erase_results = {}
+        self.after_erase = None
+
+    def run(self, args, timeout=15):
+        self.calls.append(tuple(args))
+        if args == ["devices"]:
+            stdout = "".join(f"{serial}\tfastboot\n" for serial in self.serials)
+            return subprocess.CompletedProcess(args, 0, stdout, "")
+        if args[:2] != ["-s", "TEST123"]:
+            raise AssertionError(f"Fel enhet i kommando {args}")
+        if args[2] == "getvar":
+            name = args[3]
+            value = self.variables.get(name)
+            if value is None:
+                return subprocess.CompletedProcess(
+                    args, 1, "", "FAILED (remote: 'GetVar Variable Not found')"
+                )
+            return subprocess.CompletedProcess(
+                args, 0, "", f"(bootloader) {name}: {value}\nFinished. Total time: 0.1s"
+            )
+        if args[2] == "erase" and args[3] in PARTITIONS:
+            name = args[3]
+            if self.after_erase:
+                self.after_erase(name)
+            return self.erase_results.get(
+                name,
+                subprocess.CompletedProcess(args, 0, f"Erasing '{name}' OKAY [ 0.1s]", ""),
+            )
+        raise AssertionError(f"Oväntat kommando {args}")
+
+    @property
+    def erases(self):
+        return [call for call in self.calls if len(call) >= 3 and call[2] == "erase"]
+
+
+class ResetTests(unittest.TestCase):
+    def setUp(self):
+        self.tool = SimulatedFastboot()
+        self.messages = []
+
+    def test_scan_never_erases(self):
+        info = self.tool.inspect()
+        self.assertEqual(info.serial, "TEST123")
+        self.assertEqual(tuple(name for name, _ in info.sizes), PARTITIONS)
+        self.assertEqual(self.tool.erases, [])
+
+    def test_only_requested_partitions_are_erased_in_order(self):
+        self.tool.erase(self.tool.inspect(), self.messages.append)
+        self.assertEqual(
+            self.tool.erases,
+            [("-s", "TEST123", "erase", name) for name in PARTITIONS],
+        )
+        self.assertEqual(sum("bekräftade" in line for line in self.messages), 2)
+
+    def test_requires_exactly_one_device(self):
+        for serials in ([], ["TEST123", "OTHER"]):
+            with self.subTest(serials=serials):
+                self.tool.serials = serials
+                with self.assertRaises(AppError):
+                    self.tool.inspect()
+                self.assertEqual(self.tool.erases, [])
+
+    def test_locked_bootloader_is_rejected(self):
+        self.tool.variables["unlocked"] = "no"
+        with self.assertRaisesRegex(AppError, "låst"):
+            self.tool.inspect()
+
+    def test_active_update_is_rejected(self):
+        for status in ("merging", "snapshotted", "unexpected"):
+            with self.subTest(status=status):
+                self.tool.variables["snapshot-update-status"] = status
+                with self.assertRaisesRegex(AppError, "uppdateringsstatus"):
+                    self.tool.inspect()
+
+    def test_missing_optional_variables_are_shown_as_warnings(self):
+        del self.tool.variables["unlocked"]
+        del self.tool.variables["snapshot-update-status"]
+        del self.tool.variables["has-slot:metadata"]
+        self.assertEqual(len(self.tool.inspect().warnings), 3)
+
+    def test_missing_or_zero_partition_is_rejected(self):
+        for value in (None, "0x0", "not-a-number"):
+            with self.subTest(value=value):
+                if value is None:
+                    self.tool.variables.pop("partition-size:metadata", None)
+                else:
+                    self.tool.variables["partition-size:metadata"] = value
+                with self.assertRaises(AppError):
+                    self.tool.inspect()
+                self.assertEqual(self.tool.erases, [])
+
+    def test_slotted_partition_is_rejected(self):
+        self.tool.variables["has-slot:metadata"] = "yes"
+        with self.assertRaisesRegex(AppError, "platsindelad"):
+            self.tool.inspect()
+
+    def test_changed_device_or_size_stops_before_first_erase(self):
+        info = self.tool.inspect()
+        self.tool.variables["partition-size:metadata"] = "0x2000000"
+        with self.assertRaisesRegex(AppError, "ändrats"):
+            self.tool.erase(info, self.messages.append)
+        self.assertEqual(self.tool.erases, [])
+
+        self.tool.variables["partition-size:metadata"] = "0x1000000"
+        self.tool.serials = ["OTHER"]
+        original_run = self.tool.run
+
+        def changed_device(args, timeout=15):
+            if args[:2] == ["-s", "OTHER"]:
+                args = ["-s", "TEST123", *args[2:]]
+            return original_run(args, timeout)
+
+        self.tool.run = changed_device
+        with self.assertRaisesRegex(AppError, "ändrats"):
+            self.tool.erase(info, self.messages.append)
+        self.assertEqual(self.tool.erases, [])
+
+    def test_failure_after_first_erase_reports_partial_result(self):
+        info = self.tool.inspect()
+        self.tool.erase_results["metadata"] = subprocess.CompletedProcess(
+            [], 1, "", "FAILED (remote: 'not allowed')"
+        )
+        with self.assertRaisesRegex(AppError, "Tidigare bekräftat raderade partitioner: userdata"):
+            self.tool.erase(info, self.messages.append)
+        self.assertEqual(len(self.tool.erases), 2)
+
+    def test_zero_exit_without_confirmation_stops_sequence(self):
+        info = self.tool.inspect()
+        self.tool.erase_results["userdata"] = subprocess.CompletedProcess([], 0, "Finished.", "")
+        with self.assertRaisesRegex(AppError, "kunde inte bekräftas"):
+            self.tool.erase(info, self.messages.append)
+        self.assertEqual(len(self.tool.erases), 1)
+
+    def test_remote_failure_even_with_zero_exit_is_not_success(self):
+        info = self.tool.inspect()
+        self.tool.erase_results["userdata"] = subprocess.CompletedProcess(
+            [], 0, "Erasing 'userdata' OKAY", "FAILED (remote: 'error')"
+        )
+        with self.assertRaises(AppError):
+            self.tool.erase(info, self.messages.append)
+        self.assertEqual(len(self.tool.erases), 1)
+
+    def test_new_warning_after_confirmation_stops_erase(self):
+        info = self.tool.inspect()
+        del self.tool.variables["unlocked"]
+        with self.assertRaisesRegex(AppError, "ändrats"):
+            self.tool.erase(info, self.messages.append)
+        self.assertEqual(self.tool.erases, [])
+
+    def test_update_starting_between_erases_stops_second(self):
+        info = self.tool.inspect()
+
+        def start_update(_):
+            self.tool.variables["snapshot-update-status"] = "merging"
+
+        self.tool.after_erase = start_update
+        with self.assertRaisesRegex(AppError, "Bekräftat raderade partitioner: userdata"):
+            self.tool.erase(info, self.messages.append)
+        self.assertEqual(len(self.tool.erases), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
