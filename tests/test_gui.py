@@ -1,5 +1,6 @@
 import os
 import shutil
+import subprocess
 import time
 import unittest
 from unittest.mock import patch
@@ -10,7 +11,7 @@ try:
 except ImportError:
     tk = None
 
-from redmi_partition_reset import run_gui
+from redmi_partition_reset import Fastboot, run_gui
 from virtual_phone import SERIAL, simulated_phone
 
 
@@ -87,3 +88,75 @@ class GuiTests(unittest.TestCase):
             confirm.assert_called_once()
             self.assertEqual((storage / "erases.log").read_text().splitlines(), ["userdata", "metadata"])
             self.assertEqual((storage / "boot.img").read_bytes(), b"\x03" * 4096)
+
+    def test_graphical_resume_after_partial_failure(self):
+        with simulated_phone(shutil.which("fastboot")) as (shim, storage):
+            root = tk.Tk()
+            dialogs = []
+            errors = []
+            phase = 0
+            failed = False
+            original_run = Fastboot.run
+            deadline = time.monotonic() + 120
+
+            def run(tool, args, timeout=15):
+                nonlocal failed
+                if args == ["-s", SERIAL, "erase", "metadata"] and not failed:
+                    failed = True
+                    return subprocess.CompletedProcess(args, 1, "", "FAILED (remote: 'not allowed')")
+                return original_run(tool, args, timeout)
+
+            def widgets(parent):
+                for child in parent.winfo_children():
+                    yield child
+                    yield from widgets(child)
+
+            def button(label):
+                return next(
+                    item for item in widgets(root)
+                    if isinstance(item, ttk.Button) and str(item.cget("text")) == label
+                )
+
+            def drive():
+                nonlocal phase
+                try:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError(f"Återupptagningstestet fastnade i steg {phase}")
+                    entry = next(item for item in widgets(root) if isinstance(item, ttk.Entry))
+                    log = next(item for item in widgets(root) if isinstance(item, tk.Text))
+                    if phase == 0:
+                        button("Kontrollera telefon").invoke()
+                        phase = 1
+                    elif phase == 1 and entry.instate(["!disabled"]):
+                        entry.insert(0, f"RADERA {SERIAL}")
+                        button("Radera båda partitionerna").invoke()
+                        phase = 2
+                    elif phase == 2 and dialogs:
+                        self.assertIn("userdata", dialogs[0])
+                        button("Vänta på telefon").invoke()
+                        phase = 3
+                    elif phase == 3 and entry.instate(["!disabled"]):
+                        self.assertTrue(button("Fortsätt radering").instate(["disabled"]))
+                        entry.insert(0, f"FORTSÄTT {SERIAL}")
+                        button("Fortsätt radering").invoke()
+                        phase = 4
+                    elif phase == 4 and "Raderingen bekräftades" in log.get("1.0", "end"):
+                        phase = 5
+                        root.destroy()
+                        return
+                    root.after(30, drive)
+                except Exception as exc:
+                    errors.append(repr(exc))
+                    root.destroy()
+
+            root.after(30, drive)
+            with patch("tkinter.Tk", return_value=root), patch.object(Fastboot, "run", run), patch(
+                "tkinter.messagebox.askyesno", return_value=True
+            ) as confirm, patch(
+                "tkinter.messagebox.showerror", side_effect=lambda title, message: dialogs.append(message)
+            ):
+                self.assertEqual(run_gui(str(shim)), 0)
+            self.assertEqual(errors, [])
+            self.assertEqual(phase, 5)
+            self.assertEqual(confirm.call_count, 2)
+            self.assertEqual((storage / "erases.log").read_text().splitlines(), ["userdata", "metadata"])
