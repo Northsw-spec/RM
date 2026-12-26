@@ -4,18 +4,20 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
 
 permissions:
   contents: read
   pull-requests: read
 
 concurrency:
-  group: rm-pr-${{ github.event.pull_request.number }}
+  group: rm-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
   verify:
     name: Tester och arbetsflöde
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - name: Hämta källkod
@@ -42,10 +44,48 @@ jobs:
           python3 -m unittest discover -s tests -v
           python3 -m py_compile redmi_partition_reset.py
 
+  package:
+    name: Debian 13 – ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: debian:13
+    steps:
+      - name: Installera byggberoenden
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            python3 python3-tk adb fastboot dpkg-dev binutils git ca-certificates
+      - name: Hämta källkod
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Bygg och installera paketet
+        run: |
+          set -eu
+          python3 -m unittest discover -s tests -v
+          python3 packaging/build_deb.py
+          test "$(dpkg-deb -f dist/*.deb Architecture)" = "${{ matrix.arch }}"
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$PWD"/dist/*.deb
+          rm-partition-reset --check-tools
+          rm-partition-reset --help
+      - name: Spara Debian-paketet
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: RM-Debian13-${{ matrix.arch }}
+          path: dist/*.deb
+          if-no-files-found: error
+
   merge:
     name: Automatisk merge
-    needs: verify
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false
+    needs: [verify, package]
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft == false
     runs-on: ubuntu-latest
     permissions:
       contents: write
