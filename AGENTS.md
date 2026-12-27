@@ -30,7 +30,7 @@ Testa utan fysisk telefon med en simulerad fastboot-miljö. Påstå aldrig att e
 
 ## Körning och verifiering
 
-Appen levereras som ett Debian 13-paket för Linux. Paketet innehåller Debians versioner av adb och fastboot. Installera den hämtade deb-filen med sudo apt install ./rm-partition-reset_1.4.0_amd64.deb, med filnamnet för datorns arkitektur. Apt installerar även bibliotek, Python, Tk och USB-regler som paketet behöver. Starta sedan rm-partition-reset från menyn eller terminalen.
+Appen levereras som ett Debian 13-paket för Linux. Paketet innehåller Debians versioner av adb, fastboot, mke2fs och make_f2fs. Installera den hämtade deb-filen med sudo apt install ./rm-partition-reset_1.5.0_amd64.deb, med filnamnet för datorns arkitektur. Apt installerar även bibliotek, Python, Tk och USB-regler som paketet behöver. Starta sedan rm-partition-reset från menyn eller terminalen.
 
 Flaggan --check-tools visar versionerna utan att kontakta telefonen. Flaggan --scan kontrollerar utan att radera. Flaggan --diagnose-usb visar fastboot- och USB-status utan att ändra telefonen. Flaggan --erase kräver en interaktiv bekräftelse. Flaggan --unlock-then-erase begär standardupplåsning med reservkommando efter separat bekräftelse och kräver sedan en ny bekräftelse före radering; om upplåsning nekas erbjuds direkt radering efter ny bekräftelse. Flaggan --adb-unlock gör black hat-avlåsning via ADB: tar bort låsfiler, sätter det automatiska lösenordet och fabriksåterställer, och erbjuder EDL för att förbigå bootloadern. Den valfria flaggan --fastboot och --adb används vid utveckling för att ange alternativ verktygssökväg.
 
