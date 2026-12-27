@@ -22,6 +22,9 @@ class SimulatedFastboot(Fastboot):
         self.calls = []
         self.erase_results = {}
         self.after_erase = None
+        self.reported_ability = None
+        self.oem_unlock = True
+        self.unlock_commands = []
 
     def run(self, args, timeout=15):
         self.calls.append(tuple(args))
@@ -48,7 +51,35 @@ class SimulatedFastboot(Fastboot):
                 name,
                 subprocess.CompletedProcess(args, 0, f"Erasing '{name}' OKAY [ 0.1s]", ""),
             )
+        if args[2:] == ["flashing", "get_unlock_ability"]:
+            if self.reported_ability is None:
+                return subprocess.CompletedProcess(
+                    args, 1, "", "FAILED (remote: 'unknown command')"
+                )
+            return subprocess.CompletedProcess(
+                args, 0, "", f"(bootloader) get_unlock_ability: {self.reported_ability}\n"
+            )
+        if args[2:] in (["flashing", "unlock"], ["oem", "unlock"]):
+            return self.unlock_result(args, args[-2])
         raise AssertionError(f"Oväntat kommando {args}")
+
+    def unlock_result(self, args, variant):
+        """Simulerar telefonens svar på ett upplåsningskommando."""
+        self.unlock_commands.append(variant)
+        if self.variables.get("unlocked") != "no":
+            return subprocess.CompletedProcess(
+                args, 1, "", "FAILED (remote: 'already unlocked')"
+            )
+        if variant == "flashing" and self.reported_ability != 1:
+            return subprocess.CompletedProcess(
+                args, 1, "", "FAILED (remote: 'unlock not allowed')"
+            )
+        if variant == "oem" and not self.oem_unlock:
+            return subprocess.CompletedProcess(
+                args, 1, "", "FAILED (remote: 'unlock not allowed')"
+            )
+        self.variables["unlocked"] = "yes"
+        return subprocess.CompletedProcess(args, 0, "", "OKAY")
 
     @property
     def erases(self):

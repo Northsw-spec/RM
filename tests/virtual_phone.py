@@ -26,10 +26,11 @@ def create_phone(root):
 
 
 class VirtualPhone:
-    def __init__(self, root, allow_locked_erase=False, unlock_ability=None):
+    def __init__(self, root, allow_locked_erase=False, unlock_ability=None, oem_unlock=True):
         self.root = Path(root).resolve()
         self.allow_locked_erase = allow_locked_erase
         self.unlock_ability = unlock_ability
+        self.oem_unlock = oem_unlock
         if not (self.root / MARKER).is_file():
             raise ValueError("Testtelefonens markör saknas.")
         self.lock = threading.Lock()
@@ -49,6 +50,14 @@ class VirtualPhone:
                     return b"FAILunlock not allowed"
                 (self.root / ".locked").unlink()
                 (self.root / "unlock.log").write_text("unlock\n")
+                return b"OKAY"
+            if command == "oem unlock":
+                if not self.locked:
+                    return b"FAILalready unlocked"
+                if not self.oem_unlock:
+                    return b"FAILunlock not allowed"
+                (self.root / ".locked").unlink()
+                (self.root / "unlock.log").write_text("oem unlock\n")
                 return b"OKAY"
             if command.startswith("getvar:"):
                 name = command.removeprefix("getvar:")
@@ -141,7 +150,8 @@ def shim_main():
         allow_locked_erase=os.environ.get("RM_TEST_ALLOW_LOCKED_ERASE") == "1",
         unlock_ability=int(os.environ["RM_TEST_UNLOCK_ABILITY"])
         if os.environ.get("RM_TEST_UNLOCK_ABILITY") else None,
-    ).command(" ".join(args[2:]) if args[2] == "flashing" else ":".join(args[2:]))
+        oem_unlock=os.environ.get("RM_TEST_OEM_UNLOCK", "1") == "1",
+    ).command(" ".join(args[2:]) if args[2] in ("flashing", "oem") else ":".join(args[2:]))
     if response.startswith(b"FAIL"):
         print(f"FAILED (remote: '{response[4:].decode()}')", file=sys.stderr)
         return 1
@@ -152,13 +162,18 @@ def shim_main():
     elif args[2] == "flashing":
         if response.startswith(b"INFO"):
             print("(bootloader) " + response[4:].decode(), file=sys.stderr)
+    elif args[2] == "oem":
+        print(response.decode(), file=sys.stderr)
     else:
         return 1
     return 0
 
 
 @contextmanager
-def simulated_phone(real_fastboot=None, *, locked=False, allow_locked_erase=False, unlock_ability=None):
+def simulated_phone(
+    real_fastboot=None, *, locked=False, allow_locked_erase=False,
+    unlock_ability=None, oem_unlock=True,
+):
     """Skapa en isolerad telefon och en temporär fastboot-ersättare."""
     with tempfile.TemporaryDirectory(prefix="rm-test-phone-") as directory:
         root = Path(directory)
@@ -175,7 +190,7 @@ def simulated_phone(real_fastboot=None, *, locked=False, allow_locked_erase=Fals
         )
         shim.chmod(0o755)
         server = FastbootServer(
-            VirtualPhone(storage, allow_locked_erase, unlock_ability)
+            VirtualPhone(storage, allow_locked_erase, unlock_ability, oem_unlock)
         ) if real_fastboot else None
         thread = None
         if server:
@@ -187,6 +202,7 @@ def simulated_phone(real_fastboot=None, *, locked=False, allow_locked_erase=Fals
             "RM_TEST_PORT": str(server.server_address[1]) if server else "",
             "RM_TEST_ALLOW_LOCKED_ERASE": "1" if allow_locked_erase else "0",
             "RM_TEST_UNLOCK_ABILITY": str(unlock_ability) if unlock_ability is not None else "",
+            "RM_TEST_OEM_UNLOCK": "1" if oem_unlock else "0",
         }
         try:
             with patch.dict(os.environ, env):
