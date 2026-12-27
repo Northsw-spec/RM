@@ -35,10 +35,12 @@ UNLOCK_COMMANDS = (
     ("flashing", "unlock"),
     ("oem", "unlock"),
     ("oem", "unlock-go"),
+    ("flashing", "unlock_critical"),
 )
 # Mångaenheter (t.ex. Redmi med f2fs-userdata) vill ha "format" inte "erase".
-# erase försöker först; format är reservkommandot när erase nekas.
-ERASE_COMMANDS = ("erase", "format")
+# erase försöker först; format är reservkommandot när erase nekas. Explicita
+# filsystemstyper undviker att auto-detekt (make_f2fs/mke2fs) fallerar lokalt.
+ERASE_COMMANDS = ("erase", "format", "format:ext4", "format:f2fs")
 FACTORY_RESET_NOTE = (
     "Raderingen motsvarar en fabriksåterställning: ritmönster, PIN och andra "
     "inloggningslösenord som lagras i userdata tas bort, och telefonen kan "
@@ -695,7 +697,8 @@ class Fastboot:
         if not result.returncode and not FAILURE.search(output):
             notify(
                 "Telefonen startar om till recovery. Välj 'Wipe data/factory reset' "
-                "på telefonens skärm för att slutföra fabriksåterställningen."
+                "på telefonens skärm. Saknas det (t.ex. med Family Link) kan RM ändå "
+                "radera via fastboot erase/format eller ADB-avlåsning."
             )
             return "recovery"
         notify("Recovery nekades. Startar om till EDL-läge (förbigår bootloadern) …")

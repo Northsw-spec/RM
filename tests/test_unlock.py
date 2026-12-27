@@ -57,8 +57,9 @@ class UnlockTests(unittest.TestCase):
         tool.oem_unlock = False
         info = tool.inspect()
         self.assertFalse(tool.unlock(info, lambda _: None))
-        # flashing unlock, oem unlock och oem unlock-go provades alla.
-        self.assertEqual(tool.unlock_commands, ["flashing", "oem", "oem"])
+        # flashing unlock, oem unlock, oem unlock-go och flashing unlock_critical
+        # provades alla (variantnamnet är underrubriken: flashing/oem).
+        self.assertEqual(tool.unlock_commands, ["flashing", "oem", "oem", "flashing"])
         self.assertEqual(tool.variables["unlocked"], "no")
 
     def test_unknown_ability_can_request_standard_unlock(self):
