@@ -25,6 +25,9 @@ class SimulatedFastboot(Fastboot):
         self.reported_ability = None
         self.oem_unlock = True
         self.unlock_commands = []
+        self.reboot_recovery_ok = True
+        self.oem_edl_ok = True
+        self.fallback_calls = []
 
     def run(self, args, timeout=15):
         self.calls.append(tuple(args))
@@ -67,6 +70,24 @@ class SimulatedFastboot(Fastboot):
             )
         if args[2:] in (["flashing", "unlock"], ["oem", "unlock"], ["oem", "unlock-go"]):
             return self.unlock_result(args, args[-2])
+        if args[2:] == ["reboot", "recovery"]:
+            self.fallback_calls.append("reboot recovery")
+            if not self.reboot_recovery_ok:
+                return subprocess.CompletedProcess(
+                    args, 1, "", "FAILED (remote: 'not allowed in locked state')"
+                )
+            return subprocess.CompletedProcess(
+                args, 0, "", "(bootloader) rebooting to recovery\nFinished. Total time: 0.1s"
+            )
+        if args[2:] == ["oem", "edl"]:
+            self.fallback_calls.append("oem edl")
+            if not self.oem_edl_ok:
+                return subprocess.CompletedProcess(
+                    args, 1, "", "FAILED (remote: 'unknown command')"
+                )
+            return subprocess.CompletedProcess(
+                args, 0, "", "(bootloader) entering EDL mode\nFinished. Total time: 0.1s"
+            )
         raise AssertionError(f"Oväntat kommando {args}")
 
     def unlock_result(self, args, variant):
@@ -280,6 +301,39 @@ class ResetTests(unittest.TestCase):
         with self.assertRaisesRegex(AppError, "Bekräftat raderade partitioner: userdata"):
             self.tool.erase(info, self.messages.append)
         self.assertEqual(len(self.tool.erases), 1)
+
+    def test_recovery_fallback_prefers_recovery(self):
+        info = self.tool.inspect()
+        method = self.tool.recovery_fallback(info.serial, self.messages.append)
+        self.assertEqual(method, "recovery")
+        self.assertEqual(self.tool.fallback_calls, ["reboot recovery"])
+        self.assertTrue(any("recovery" in line for line in self.messages))
+
+    def test_recovery_fallback_falls_back_to_edl(self):
+        self.tool.reboot_recovery_ok = False
+        info = self.tool.inspect()
+        method = self.tool.recovery_fallback(info.serial, self.messages.append)
+        self.assertEqual(method, "edl")
+        self.assertEqual(self.tool.fallback_calls, ["reboot recovery", "oem edl"])
+
+    def test_recovery_fallback_raises_when_both_denied(self):
+        self.tool.reboot_recovery_ok = False
+        self.tool.oem_edl_ok = False
+        with self.assertRaisesRegex(AppError, "recovery eller EDL"):
+            self.tool.recovery_fallback("TEST123", self.messages.append)
+
+    def test_erase_denial_then_recovery_fallback(self):
+        # Speglar GUI/CLI-flödet: när erase nekas erbjuds reservåterställning.
+        self.tool.variables["unlocked"] = "no"
+        self.tool.erase_results["userdata"] = subprocess.CompletedProcess(
+            [], 1, "", "FAILED (remote: 'Erase is not allowed in lock state')"
+        )
+        info = self.tool.inspect()
+        with self.assertRaises(AppError):
+            self.tool.erase(info, self.messages.append)
+        method = self.tool.recovery_fallback(info.serial, self.messages.append)
+        self.assertEqual(method, "recovery")
+        self.assertIn(("reboot", "recovery"), [call[2:] for call in self.tool.calls])
 
 
 if __name__ == "__main__":

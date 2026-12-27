@@ -14,7 +14,7 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "rm-partition-reset"
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 MAINTAINER = "Northsw-spec <140842892+Northsw-spec@users.noreply.github.com>"
 TOOLS = ("adb", "fastboot")
 
@@ -123,6 +123,7 @@ Description: Grafiskt verktyg för Android-partitioner
  Raderar userdata och metadata efter kontroll och bekräftelse.
  Begär standardupplåsning med reservkommando för låsta bootloaders.
  Black hat-avlåsning via ADB: ta bort lås, fabriksåterställ, EDL.
+ Automatisk reservåterställning via recovery/EDL när fastboot nekas.
  Innehåller Debians adb och fastboot.
 """)
         # dpkg-deb kräver katalogrättigheter från 0755 oberoende av umask.
