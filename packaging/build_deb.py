@@ -17,6 +17,9 @@ PACKAGE = "rm-partition-reset"
 VERSION = "1.5.0"
 MAINTAINER = "Northsw-spec <140842892+Northsw-spec@users.noreply.github.com>"
 TOOLS = ("adb", "fastboot", "mke2fs", "make_f2fs")
+# Alternativa binärnamn vissa paket använder; verktyget packas ändå under
+# sitt RM-namn så fastboot hittar det. t.ex. ger f2fs-tools mkfs.f2fs.
+TOOL_ALIASES = {"make_f2fs": ("mkfs.f2fs",)}
 
 
 def command(args, *, cwd=None):
@@ -47,14 +50,18 @@ def tool_metadata(name):
     binären i vanliga platser först och paketägsaren avgörs sedan via dpkg.
     """
     binary = None
-    for candidate in (Path("/usr/bin") / name, Path("/usr/sbin") / name):
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            binary = candidate
+    for cand in (name,) + TOOL_ALIASES.get(name, ()):
+        for directory in (Path("/usr/bin"), Path("/usr/sbin")):
+            path = directory / cand
+            if path.is_file() and os.access(path, os.X_OK):
+                binary = path
+                break
+        if binary is not None:
             break
-    if binary is None:
-        found = shutil.which(name)
+        found = shutil.which(cand)
         if found:
             binary = Path(found)
+            break
     if binary is None:
         raise ValueError(f"{name} saknas i byggmiljön.")
     owner = command(["dpkg-query", "-S", str(binary)]).split(":", 1)[0].strip()

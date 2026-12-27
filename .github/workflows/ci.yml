@@ -63,7 +63,7 @@ jobs:
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             python3 python3-tk adb fastboot dpkg-dev binutils git ca-certificates \
-            xvfb xauth xfonts-base
+            e2fsprogs f2fs-tools xvfb xauth xfonts-base
       - name: Hämta källkod
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
