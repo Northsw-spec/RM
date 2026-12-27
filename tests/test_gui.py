@@ -11,7 +11,7 @@ try:
 except ImportError:
     tk = None
 
-from redmi_partition_reset import Fastboot, run_gui
+from redmi_partition_reset import ADB_LOCK_FILES, AUTO_PASSWORD, Fastboot, run_gui
 from virtual_phone import SERIAL, simulated_phone
 
 
@@ -374,3 +374,63 @@ class GuiTests(unittest.TestCase):
             self.assertEqual(phase, 5)
             self.assertEqual(confirm.call_count, 2)
             self.assertEqual((storage / "erases.log").read_text().splitlines(), ["userdata", "metadata"])
+
+    def test_graphical_adb_unlock(self):
+        from test_adb_unlock import SimulatedAdb
+
+        adb = SimulatedAdb()
+        adb.testharness_supported = False
+        root = tk.Tk()
+        errors = []
+        phase = 0
+        deadline = time.monotonic() + 60
+
+        def widgets(parent):
+            for child in parent.winfo_children():
+                yield child
+                yield from widgets(child)
+
+        def button(label):
+            return next(
+                item for item in widgets(root)
+                if isinstance(item, ttk.Button) and str(item.cget("text")) == label
+            )
+
+        def fail_dialog(title, message):
+            errors.append(f"{title}: {message}")
+            destroy_test_root(root)
+
+        def drive():
+            nonlocal phase
+            try:
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"ADB-avlåsningstestet fastnade i steg {phase}")
+                log = next(item for item in widgets(root) if isinstance(item, tk.Text))
+                text = log.get("1.0", "end")
+                if phase == 0:
+                    button("ADB-avlåsning").invoke()
+                    phase = 1
+                elif phase == 1 and "ADB-avlåsning:" in text:
+                    self.assertEqual(adb.removed_locks, list(ADB_LOCK_FILES))
+                    self.assertIn(AUTO_PASSWORD, adb.set_pins)
+                    self.assertIn("recovery", adb.rebooted_to)
+                    phase = 2
+                    destroy_test_root(root)
+                    return
+                root.after(30, drive)
+            except Exception as exc:
+                errors.append(repr(exc))
+                destroy_test_root(root)
+
+        root.after(30, drive)
+        with patch("tkinter.Tk", return_value=root), patch(
+            "tkinter.messagebox.askyesno", return_value=True
+        ) as confirm, patch("tkinter.messagebox.showerror", side_effect=fail_dialog), patch(
+            "tkinter.messagebox.showwarning", side_effect=fail_dialog
+        ), patch("redmi_partition_reset.Adb", return_value=adb), patch(
+            "redmi_partition_reset.resolve_adb", return_value="simulated-adb"
+        ), patch("redmi_partition_reset.detect_edl", return_value=[]):
+            self.assertEqual(run_gui("använd-en-fastboot-sökväg"), 0)
+        self.assertEqual(errors, [])
+        self.assertEqual(phase, 2)
+        confirm.assert_called_once()
