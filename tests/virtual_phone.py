@@ -68,6 +68,8 @@ class VirtualPhone:
                     "unlocked": "no" if self.locked else "yes",
                     "snapshot-update-status": "none",
                     "is-userspace": "no",
+                    "erase-block-size": "0x1000",
+                    "logical-block-size": "0x1000",
                 }
                 for partition in PARTITIONS:
                     values[f"has-slot:{partition}"] = "no"
@@ -76,14 +78,14 @@ class VirtualPhone:
                         (self.root / f"{partition}.img").stat().st_size
                     )
                 return ("OKAY" + values[name]).encode() if name in values else b"FAILunknown variable"
-            if command.startswith("erase:"):
-                name = command.removeprefix("erase:")
+            if command.startswith("erase:") or command.startswith("format:"):
+                name = command.split(":", 1)[1]
                 if name not in ("userdata", "metadata"):
                     return b"FAILpartition not allowed in test"
                 with (self.root / "attempts.log").open("a") as log:
                     log.write(name + "\n")
                 if self.locked and not self.allow_locked_erase:
-                    return b"FAILErase is not allowed in lock state"
+                    return b"FAILerase is not allowed in lock state"
                 path = self.root / f"{name}.img"
                 path.write_bytes(b"\xff" * path.stat().st_size)
                 with (self.root / "erases.log").open("a") as log:
@@ -159,6 +161,8 @@ def shim_main():
         print(f"{args[3]}: {response[4:].decode()}", file=sys.stderr)
     elif args[2] == "erase":
         print(f"Erasing '{args[3]}' OKAY [ 0.1s]", file=sys.stderr)
+    elif args[2] == "format":
+        print(f"Formatting '{args[3]}' OKAY [ 0.1s]", file=sys.stderr)
     elif args[2] == "flashing":
         if response.startswith(b"INFO"):
             print("(bootloader) " + response[4:].decode(), file=sys.stderr)

@@ -53,7 +53,10 @@ class IntegrationTests(unittest.TestCase):
                     with self.assertRaisesRegex(AppError, "låst bootloader"):
                         tool.erase(info, lambda _: None)
                     self.assertFalse((storage / "erases.log").exists())
-                    self.assertEqual((storage / "attempts.log").read_text().splitlines(), ["userdata"])
+                    # erase (och ev. format) för userdata har försökts; metadata ej nådd.
+                    attempts = (storage / "attempts.log").read_text().splitlines()
+                    self.assertIn("userdata", attempts)
+                    self.assertNotIn("metadata", attempts)
                 self.assertEqual((storage / "boot.img").read_bytes(), b"\x03" * 4096)
 
     def test_locked_phone_accepting_and_rejecting_erase(self):

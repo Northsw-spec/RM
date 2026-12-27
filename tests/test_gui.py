@@ -309,15 +309,17 @@ class GuiTests(unittest.TestCase):
             dialogs = []
             errors = []
             phase = 0
-            failed = False
             original_run = Fastboot.run
             deadline = time.monotonic() + 120
+            meta_attempts = {"count": 0}
 
             def run(tool, args, timeout=15):
-                nonlocal failed
-                if args == ["-s", SERIAL, "erase", "metadata"] and not failed:
-                    failed = True
-                    return subprocess.CompletedProcess(args, 1, "", "FAILED (remote: 'not allowed')")
+                # Låt metadata misslyckas med både erase och format första
+                # gången så att ett återupptagande (resume) krävs.
+                if len(args) >= 4 and args[2] in ("erase", "format") and args[3] == "metadata":
+                    if meta_attempts["count"] < 2:
+                        meta_attempts["count"] += 1
+                        return subprocess.CompletedProcess(args, 1, "", "FAILED (remote: 'not allowed')")
                 return original_run(tool, args, timeout)
 
             def widgets(parent):
