@@ -43,13 +43,19 @@ class SimulatedFastboot(Fastboot):
             return subprocess.CompletedProcess(
                 args, 0, "", f"(bootloader) {name}: {value}\nFinished. Total time: 0.1s"
             )
-        if args[2] == "erase" and args[3] in PARTITIONS:
+        if args[2] in ("erase", "format") and args[3] in PARTITIONS:
             name = args[3]
             if self.after_erase:
                 self.after_erase(name)
+            default_output = (
+                f"Erasing '{name}' OKAY [ 0.1s]" if args[2] == "erase"
+                else f"Formatting '{name}' OKAY [ 0.1s]"
+            )
             return self.erase_results.get(
-                name,
-                subprocess.CompletedProcess(args, 0, f"Erasing '{name}' OKAY [ 0.1s]", ""),
+                (args[2], name),
+                self.erase_results.get(
+                    name, subprocess.CompletedProcess(args, 0, default_output, "")
+                ),
             )
         if args[2:] == ["flashing", "get_unlock_ability"]:
             if self.reported_ability is None:
@@ -59,7 +65,7 @@ class SimulatedFastboot(Fastboot):
             return subprocess.CompletedProcess(
                 args, 0, "", f"(bootloader) get_unlock_ability: {self.reported_ability}\n"
             )
-        if args[2:] in (["flashing", "unlock"], ["oem", "unlock"]):
+        if args[2:] in (["flashing", "unlock"], ["oem", "unlock"], ["oem", "unlock-go"]):
             return self.unlock_result(args, args[-2])
         raise AssertionError(f"Oväntat kommando {args}")
 
@@ -104,6 +110,23 @@ class ResetTests(unittest.TestCase):
             [("-s", "TEST123", "erase", name) for name in PARTITIONS],
         )
         self.assertEqual(sum("bekräftade" in line for line in self.messages), 2)
+
+    def test_erase_falls_back_to_format_for_f2fs(self):
+        # När erase nekas (t.ex. f2fs/locked state) är format reservkommandot.
+        self.tool.erase_results[("erase", "userdata")] = subprocess.CompletedProcess(
+            [], 1, "", "FAILED (remote: 'not allowed in locked state')"
+        )
+        info = self.tool.inspect()
+        self.tool.erase(info, self.messages.append)
+        commands = [
+            (call[2], call[3]) for call in self.tool.calls
+            if len(call) >= 3 and call[2] in ("erase", "format")
+        ]
+        # userdata: erase sedan format; metadata: erase lyckas direkt.
+        self.assertEqual(
+            commands,
+            [("erase", "userdata"), ("format", "userdata"), ("erase", "metadata")],
+        )
 
     def test_requires_exactly_one_device(self):
         for serials in ([], ["TEST123", "OTHER"]):

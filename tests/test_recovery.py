@@ -115,14 +115,13 @@ class RecoveryTests(unittest.TestCase):
     def test_resume_after_mode_change_does_not_repeat_completed_partition(self):
         original = self.tool.run
         writes = []
-        fail = True
+        meta_fails = {"n": 2}
 
         def run(args, timeout=15):
-            nonlocal fail
-            if len(args) > 2 and args[2] == "erase":
+            if len(args) > 2 and args[2] in ("erase", "format"):
                 writes.append(args[3])
-                if args[3] == "metadata" and fail:
-                    fail = False
+                if args[3] == "metadata" and meta_fails["n"] > 0:
+                    meta_fails["n"] -= 1
                     return self.failure(args, "not allowed")
             return original(args, timeout)
 
@@ -137,7 +136,7 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(current.mode, "fastbootd")
             accept_resume(progress, current)
             self.tool.erase(progress.expected, self.messages.append, progress, retry_uncertain=True)
-        self.assertEqual(writes, ["userdata", "metadata", "metadata"])
+        self.assertEqual(writes, ["userdata", "metadata", "metadata", "metadata"])
         self.assertEqual(progress.completed, ["userdata", "metadata"])
 
     def test_no_retry_if_device_changes_after_busy(self):
@@ -171,14 +170,13 @@ class RecoveryTests(unittest.TestCase):
     def test_terminal_resume_preserves_completed_partition(self):
         original = self.tool.run
         writes = []
-        fail = True
+        meta_fails = {"n": 2}
 
         def run(args, timeout=15):
-            nonlocal fail
-            if len(args) > 2 and args[2] == "erase":
+            if len(args) > 2 and args[2] in ("erase", "format"):
                 writes.append(args[3])
-                if args[3] == "metadata" and fail:
-                    fail = False
+                if args[3] == "metadata" and meta_fails["n"] > 0:
+                    meta_fails["n"] -= 1
                     return self.failure(args, "not allowed")
             return original(args, timeout)
 
@@ -190,7 +188,7 @@ class RecoveryTests(unittest.TestCase):
             contextlib.redirect_stdout(io.StringIO())
         ), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(run_cli(argparse.Namespace(fastboot="", scan=False)), 0)
-        self.assertEqual(writes, ["userdata", "metadata", "metadata"])
+        self.assertEqual(writes, ["userdata", "metadata", "metadata", "metadata"])
 
     def test_logical_partition_requires_userspace(self):
         self.tool.variables["is-logical:metadata"] = "yes"

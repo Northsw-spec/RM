@@ -31,7 +31,14 @@ READ_TRANSIENT = re.compile(
     re.IGNORECASE,
 )
 RETRY_DELAYS = (1, 3)
-UNLOCK_COMMANDS = (("flashing", "unlock"), ("oem", "unlock"))
+UNLOCK_COMMANDS = (
+    ("flashing", "unlock"),
+    ("oem", "unlock"),
+    ("oem", "unlock-go"),
+)
+# Mångaenheter (t.ex. Redmi med f2fs-userdata) vill ha "format" inte "erase".
+# erase försöker först; format är reservkommandot när erase nekas.
+ERASE_COMMANDS = ("erase", "format")
 FACTORY_RESET_NOTE = (
     "Raderingen motsvarar en fabriksåterställning: ritmönster, PIN och andra "
     "inloggningslösenord som lagras i userdata tas bort, och telefonen kan "
@@ -609,21 +616,42 @@ class Fastboot:
                 notify(f"Skickar raderingskommando för {name} …")
                 # Ett avbrutet kommando kan ha hunnit påverka telefonen.
                 progress.uncertain = name
-                try:
-                    result = self.run(["-s", expected.serial, "erase", name], timeout=300)
-                    output = self.output(result)
-                except AppError as exc:
-                    raise AppError(
-                        f"Raderingen av {name} kunde inte bekräftas. "
-                        f"Tidigare bekräftat raderade partitioner: {done}. "
-                        f"{name} kan ha påverkats. Kontrollera telefonen innan nytt försök. {exc}"
-                    ) from exc
-                success = re.search(
-                    rf"Erasing\s+['\"]{re.escape(name)}['\"]\s+OKAY\b",
-                    output,
-                    re.IGNORECASE,
-                )
-                if not result.returncode and not FAILURE.search(output) and success:
+                result = None
+                output = ""
+                success = None
+                for command in ERASE_COMMANDS:
+                    try:
+                        result = self.run(
+                            ["-s", expected.serial, command, name], timeout=300
+                        )
+                        output = self.output(result)
+                    except AppError as exc:
+                        raise AppError(
+                            f"Raderingen av {name} kunde inte bekräftas. "
+                            f"Tidigare bekräftat raderade partitioner: {done}. "
+                            f"{name} kan ha påverkats. Kontrollera telefonen innan nytt försök. {exc}"
+                        ) from exc
+                    success = re.search(
+                        rf"(?:Erasing|Formatting)\s+['\"]{re.escape(name)}['\"].*?\bOKAY\b",
+                        output,
+                        re.IGNORECASE | re.DOTALL,
+                    )
+                    if not result.returncode and not FAILURE.search(output) and success:
+                        break
+                    # Vid upptagenhet försök inte format; erase upprepas istället.
+                    if (
+                        command == "erase"
+                        and result.returncode
+                        and len(FAILURE.findall(output)) == 1
+                        and REMOTE_BUSY.search(output)
+                    ):
+                        break
+                if (
+                    result is not None
+                    and not result.returncode
+                    and not FAILURE.search(output)
+                    and success
+                ):
                     progress.completed.append(name)
                     progress.uncertain = None
                     notify(f"Fastboot bekräftade radering av {name}.")
@@ -632,7 +660,7 @@ class Fastboot:
                 # Bara ett uttryckligt tillfälligt svar från enheten får automatiskt
                 # upprepas. Identitet och status kontrolleras på nytt före varje försök.
                 if (
-                    not success and result.returncode
+                    not success and result is not None and result.returncode
                     and len(FAILURE.findall(output)) == 1
                     and REMOTE_BUSY.search(output)
                     and attempt < len(RETRY_DELAYS)
@@ -642,7 +670,8 @@ class Fastboot:
                     continue
                 hint = (
                     "Telefonen rapporterar låst bootloader. RM kan inte tvinga telefonen "
-                    "att godkänna raderingen."
+                    "att godkänna raderingen. Försök avlås först (flashing/oem unlock) "
+                    "eller starta om till EDL/recovery."
                     if current.lock_state == "låst"
                     else self.recovery_hint(current.mode, expected.serial)
                 )
