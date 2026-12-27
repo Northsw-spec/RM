@@ -40,16 +40,31 @@ def write_file(path, content, mode=0o644):
 
 
 def tool_metadata(name):
-    fields = command([
-        "dpkg-query", "-W", "-f=${source:Package}\t${source:Version}", name
-    ]).split("\t")
-    if len(fields) != 2 or fields[0] != "android-platform-tools" or not fields[1]:
-        raise ValueError(f"{name} måste komma från Debians android-platform-tools.")
-    binary = Path("/usr/bin") / name
-    copyright_file = Path("/usr/share/doc") / name / "copyright"
-    if not binary.is_file() or not os.access(binary, os.X_OK) or not copyright_file.is_file():
+    """Hitta verktygsbinär och paketinformation i byggmiljön.
+
+    adb och fastboot är egna binarpaket, men mke2fs och make_f2fs ligger
+    ofta direkt i android-platform-tools utan eget binarpaket. Därför söks
+    binären i vanliga platser först och paketägsaren avgörs sedan via dpkg.
+    """
+    binary = None
+    for candidate in (Path("/usr/bin") / name, Path("/usr/sbin") / name):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            binary = candidate
+            break
+    if binary is None:
+        found = shutil.which(name)
+        if found:
+            binary = Path(found)
+    if binary is None:
+        raise ValueError(f"{name} saknas i byggmiljön.")
+    owner = command(["dpkg-query", "-S", str(binary)]).split(":", 1)[0].strip()
+    version = command(["dpkg-query", "-W", "-f=${Version}", owner]).strip()
+    copyright_file = Path("/usr/share/doc") / owner / "copyright"
+    if not copyright_file.is_file():
+        copyright_file = Path("/usr/share/doc") / name / "copyright"
+    if not copyright_file.is_file():
         raise ValueError(f"{name} eller dess licensinformation saknas.")
-    return binary, copyright_file, fields[1]
+    return binary, copyright_file, version
 
 
 def build(output_dir):
