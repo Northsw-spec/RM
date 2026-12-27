@@ -46,7 +46,7 @@ class SimulatedFastboot(Fastboot):
             return subprocess.CompletedProcess(
                 args, 0, "", f"(bootloader) {name}: {value}\nFinished. Total time: 0.1s"
             )
-        if args[2] in ("erase", "format") and args[3] in PARTITIONS:
+        if args[2] in ("erase", "format", "format:ext4", "format:f2fs") and args[3] in PARTITIONS:
             name = args[3]
             if self.after_erase:
                 self.after_erase(name)
@@ -68,7 +68,10 @@ class SimulatedFastboot(Fastboot):
             return subprocess.CompletedProcess(
                 args, 0, "", f"(bootloader) get_unlock_ability: {self.reported_ability}\n"
             )
-        if args[2:] in (["flashing", "unlock"], ["oem", "unlock"], ["oem", "unlock-go"]):
+        if args[2:] in (
+            ["flashing", "unlock"], ["oem", "unlock"], ["oem", "unlock-go"],
+            ["flashing", "unlock_critical"],
+        ):
             return self.unlock_result(args, args[-2])
         if args[2:] == ["reboot", "recovery"]:
             self.fallback_calls.append("reboot recovery")
@@ -147,6 +150,30 @@ class ResetTests(unittest.TestCase):
         self.assertEqual(
             commands,
             [("erase", "userdata"), ("format", "userdata"), ("erase", "metadata")],
+        )
+
+    def test_format_falls_back_to_explicit_filesystem_types(self):
+        # När erase och format (auto) fallerar (t.ex. make_f2fs-status 1) är
+        # format:ext4 nästa reserv så att auto-detekt inte är en flaskhals.
+        self.tool.erase_results[("erase", "userdata")] = subprocess.CompletedProcess(
+            [], 1, "", "FAILED (remote: 'not allowed in locked state')"
+        )
+        self.tool.erase_results[("format", "userdata")] = subprocess.CompletedProcess(
+            [], 1, "", "fastboot: error: Cannot generate image for userdata"
+        )
+        info = self.tool.inspect()
+        self.tool.erase(info, self.messages.append)
+        commands = [
+            (call[2], call[3]) for call in self.tool.calls
+            if len(call) >= 3 and call[2] in ("erase", "format", "format:ext4", "format:f2fs")
+        ]
+        # userdata: erase, format, format:ext4 (lyckas); metadata: erase lyckas direkt.
+        self.assertEqual(
+            commands,
+            [
+                ("erase", "userdata"), ("format", "userdata"), ("format:ext4", "userdata"),
+                ("erase", "metadata"),
+            ],
         )
 
     def test_requires_exactly_one_device(self):

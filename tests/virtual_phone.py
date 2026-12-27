@@ -45,7 +45,7 @@ class VirtualPhone:
                 if self.unlock_ability is None:
                     return b"FAILunknown command"
                 return f"INFOget_unlock_ability: {self.unlock_ability}".encode()
-            if command == "flashing unlock":
+            if command in ("flashing unlock", "flashing unlock_critical"):
                 if not self.locked or self.unlock_ability != 1:
                     return b"FAILunlock not allowed"
                 (self.root / ".locked").unlink()
@@ -79,7 +79,9 @@ class VirtualPhone:
                     )
                 return ("OKAY" + values[name]).encode() if name in values else b"FAILunknown variable"
             if command.startswith("erase:") or command.startswith("format:"):
-                name = command.split(":", 1)[1]
+                # namnet är sista segmentet: "erase:userdata", "format:userdata",
+                # "format:ext4:userdata" eller "format:f2fs:userdata".
+                name = command.split(":")[-1]
                 if name not in ("userdata", "metadata"):
                     return b"FAILpartition not allowed in test"
                 with (self.root / "attempts.log").open("a") as log:
@@ -169,7 +171,7 @@ def shim_main():
         print(f"{args[3]}: {response[4:].decode()}", file=sys.stderr)
     elif args[2] == "erase":
         print(f"Erasing '{args[3]}' OKAY [ 0.1s]", file=sys.stderr)
-    elif args[2] == "format":
+    elif args[2].startswith("format"):
         print(f"Formatting '{args[3]}' OKAY [ 0.1s]", file=sys.stderr)
     elif args[2] == "flashing":
         if response.startswith(b"INFO"):
