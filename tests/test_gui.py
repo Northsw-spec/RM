@@ -369,6 +369,8 @@ class GuiTests(unittest.TestCase):
             with patch("tkinter.Tk", return_value=root), patch.object(Fastboot, "run", run), patch(
                 "tkinter.messagebox.askyesno", return_value=True
             ) as confirm, patch(
+                "tkinter.messagebox.showinfo", side_effect=lambda title, message: dialogs.append(message)
+            ), patch(
                 "tkinter.messagebox.showerror", side_effect=lambda title, message: dialogs.append(message)
             ):
                 self.assertEqual(run_gui(str(shim)), 0)

@@ -91,6 +91,14 @@ class VirtualPhone:
                 with (self.root / "erases.log").open("a") as log:
                     log.write(name + "\n")
                 return b"OKAY"
+            if command in ("reboot:recovery", "reboot recovery", "reboot-recovery"):
+                with (self.root / "fallback.log").open("a") as log:
+                    log.write("reboot recovery\n")
+                return b"OKAY"
+            if command in ("oem edl", "oem:edl"):
+                with (self.root / "fallback.log").open("a") as log:
+                    log.write("oem edl\n")
+                return b"OKAY"
             return b"FAILunsupported command"
 
 
@@ -168,6 +176,8 @@ def shim_main():
             print("(bootloader) " + response[4:].decode(), file=sys.stderr)
     elif args[2] == "oem":
         print(response.decode(), file=sys.stderr)
+    elif args[2] == "reboot":
+        print(f"Rebooting to {args[3]} OKAY [ 0.1s]", file=sys.stderr)
     else:
         return 1
     return 0

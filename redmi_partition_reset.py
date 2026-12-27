@@ -682,6 +682,35 @@ class Fastboot:
                     f"{self.error_detail(output)}\n{hint}"
                 )
 
+    def recovery_fallback(self, serial: str, notify) -> str:
+        """Automatisk reservåterställning när fastboot-metoder nekas.
+
+        Startar om telefonen till recovery (fabriksåterställ WIPE_DATA) eller,
+        om det nekas, EDL-läge (förbigår bootloadern). Returnerar vilken metod
+        som accepterades. Kräver att RM får skicka omstartskommandon som reserv.
+        """
+        notify("Reservåterställning: startar om till recovery (fabriksåterställ) …")
+        result = self.run(["-s", serial, "reboot", "recovery"], timeout=60)
+        output = self.output(result)
+        if not result.returncode and not FAILURE.search(output):
+            notify(
+                "Telefonen startar om till recovery. Välj 'Wipe data/factory reset' "
+                "på telefonens skärm för att slutföra fabriksåterställningen."
+            )
+            return "recovery"
+        notify("Recovery nekades. Startar om till EDL-läge (förbigår bootloadern) …")
+        result = self.run(["-s", serial, "oem", "edl"], timeout=60)
+        output = self.output(result)
+        if not result.returncode and not FAILURE.search(output):
+            notify(
+                "Telefonen startar om till EDL-läge (Qualcomm 9008). "
+                "Enheten kan nu flashas via qdl/firehose."
+            )
+            return "edl"
+        raise AppError(
+            "Kunde inte starta om till recovery eller EDL. " + self.error_detail(output)
+        )
+
 
 class Adb:
     """ADB-gränssnitt för black hat-avlåsning utan fastboot.
@@ -927,6 +956,12 @@ def run_cli(args: argparse.Namespace) -> int:
                 return 0
             except AppError as exc:
                 print(f"Åtgärden avbröts. {exc}\n{describe_progress(progress)}", file=sys.stderr)
+                # Automatisk reservåterställning när fastboot-metoderna nekades.
+                try:
+                    method = tool.recovery_fallback(info.serial, print)
+                    print(f"Reservåterställning: {method} accepterades.")
+                except AppError as fallback_exc:
+                    print(f"Reservfallback misslyckades: {fallback_exc}", file=sys.stderr)
             print(
                 "Kontrollera telefonen. Du kan ansluta den igen eller manuellt byta "
                 "mellan bootloaderns fastboot och fastbootd om telefonen stöder det."
@@ -1223,8 +1258,19 @@ def run_gui(initial_path: str) -> int:
                     "Raderingen bekräftades. " + FACTORY_RESET_NOTE +
                     " Starta om telefonen manuellt.",
                 ))
-            except Exception as exc:
-                events.put(("erase_error", str(exc)))
+            except AppError as exc:
+                # Automatisk reservåterställning när fastboot-metoderna nekades.
+                try:
+                    method = tool.recovery_fallback(
+                        progress.expected.serial,
+                        lambda line: events.put(("log", line)),
+                    )
+                    events.put(("erase_fallback", (str(exc), method)))
+                except Exception as fallback_exc:
+                    events.put((
+                        "erase_error",
+                        f"{exc}\nReservfallback misslyckades: {fallback_exc}",
+                    ))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1408,6 +1454,18 @@ def run_gui(initial_path: str) -> int:
                     detail = value + "\n" + describe_progress(progress)
                     log_line(detail)
                     messagebox.showerror("Raderingen avbröts", detail)
+                elif kind == "erase_fallback":
+                    detail, method = value
+                    note = (
+                        "Telefonen startar om till recovery. Välj 'Wipe data/factory "
+                        "reset' på telefonens skärm för att slutföra fabriksåterställningen."
+                        if method == "recovery" else
+                        "Telefonen startar om till EDL-läge (Qualcomm 9008). "
+                        "Enheten kan nu flashas via qdl/firehose."
+                    )
+                    status.set("Raderingen nekades. Reservåterställning igång.")
+                    log_line(detail + "\nReservmetod: " + method + ". " + note)
+                    messagebox.showinfo("Reservåterställning", detail + "\n\n" + note)
                 elif kind == "adb_unlock_ok":
                     serial, removed, method, edl = value
                     invalidate()

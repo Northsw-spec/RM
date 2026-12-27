@@ -190,7 +190,24 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(run_cli(argparse.Namespace(fastboot="", scan=False)), 0)
         self.assertEqual(writes, ["userdata", "metadata", "metadata", "metadata"])
 
-    def test_logical_partition_requires_userspace(self):
+    def test_terminal_erase_denial_triggers_recovery_fallback(self):
+        # När erase nekas ska CLI automatiskt försöka reservåterställning (recovery/EDL).
+        original = self.tool.run
+
+        def run(args, timeout=15):
+            if len(args) > 2 and args[2] in ("erase", "format"):
+                return self.failure(args, "not allowed in locked state")
+            return original(args, timeout)
+
+        with patch.object(self.tool, "run", side_effect=run), patch(
+            "redmi_partition_reset.Fastboot", return_value=self.tool
+        ), patch("redmi_partition_reset.resolve_fastboot", return_value="simulated"), patch(
+            "sys.stdin.isatty", return_value=True
+        ), patch("builtins.input", side_effect=["RADERA TEST123", "AVSLUTA"]), (
+            contextlib.redirect_stdout(io.StringIO())
+        ), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(run_cli(argparse.Namespace(fastboot="", scan=False)), 1)
+        self.assertEqual(self.tool.fallback_calls, ["reboot recovery"])
         self.tool.variables["is-logical:metadata"] = "yes"
         with self.assertRaisesRegex(AppError, "fastbootd manuellt"):
             self.tool.inspect()
