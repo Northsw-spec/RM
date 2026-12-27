@@ -45,12 +45,50 @@ ADB_LOCK_FILES = (
     "/data/system/gatekeeper.password.key",
     "/data/system/gatekeeper.pattern.key",
     "/data/system/locksettings.db",
+    "/data/system/locksettings.db-shm",
+    "/data/system/locksettings.db-wal",
+    "/data/system/users/0/settings_fingerprint.xml",
+    "/data/system/users/0/fpdata/user.db",
 )
+# Gilliga tillstånd för rader i "adb devices"-utdata.
+ADB_DEVICE_STATES = {
+    "device", "unauthorized", "offline", "recovery",
+    "sideload", "bootloader", "fastboot",
+}
 # Qualcomm EDL (Emergency Download) använder vendor-ID 05c6; 9008 är firehose.
 EDL_QUALCOMM_VENDOR = "05c6"
 EDL_QUALCOMM_FIREHOSE = "9008"
 # Det automatiska lösenord som appen hanterar åt användaren.
 AUTO_PASSWORD = "0000"
+
+
+def parse_partition_size(raw: str) -> int | None:
+    """Tolka en fastboot-rapporterad partitionsstorlek (hex eller decimal).
+
+    Många Redmi/Qualcomm-enheter rapporterar ``partition-size:<name>`` som
+    hexadecimalt UTAN ``0x``-prefix (implicit hex, t.ex. ``4723FBE00`` eller
+    ``3321fa800``). Vissa rapporterar decimalt eller med ``0x``. Funktionen
+    hanterar alla varianter samt ev. tusentalsavgränsare och enhetssuffix.
+    Returnerar None när värdet inte kan tolkas, så att anroparen kan behandla
+    det som okänd storlek i stället för att avbryta.
+    """
+    text = raw.strip().replace(",", "").replace("_", "")
+    text = re.sub(r"[Bb]$", "", text).strip()  # ev. "B"-suffix för bytes
+    if not text:
+        return None
+    if text.lower().startswith("0x"):
+        text = text[2:]
+        base = 16
+    elif re.search(r"[a-fA-F]", text):
+        base = 16  # implicit hex (innehåller a-f)
+    else:
+        base = 10  # ren decimal
+    if not re.fullmatch(r"[0-9a-fA-F]+", text):
+        return None
+    try:
+        return int(text, base)
+    except ValueError:
+        return None
 
 
 class AppError(Exception):
@@ -380,10 +418,14 @@ class Fastboot:
                 )
                 sizes.append((name, None))
                 continue
-            try:
-                size = int(raw_size, 16 if raw_size.lower().startswith("0x") else 10)
-            except (TypeError, ValueError) as exc:
-                raise AppError(f"Ogiltig rapporterad storlek för {name}.") from exc
+            size = parse_partition_size(raw_size)
+            if size is None:
+                warnings.append(
+                    f"Storleken för {name} ({raw_size}) kunde inte tolkas. "
+                    "Fastboot får avgöra om partitionen kan raderas."
+                )
+                sizes.append((name, None))
+                continue
             if size <= 0:
                 raise AppError(f"Partitionen {name} kunde inte verifieras.")
             sizes.append((name, size))
@@ -645,18 +687,23 @@ class Adb:
         return (result.stdout + "\n" + result.stderr).strip()
 
     def devices(self) -> list[tuple[str, str]]:
-        """Returnera (serienummer, tillstånd) för anslutna ADB-enheter."""
+        """Returnera (serienummer, tillstånd) för anslutna ADB-enheter.
+
+        Filtrerar bort daemon- och statusrader (t.ex. "* daemon started")
+        så att bara riktiga enhetsrader med ett giltigt ADB-tillstånd räknas.
+        """
         result = self.run(["devices"])
         output = self.output(result)
         if result.returncode:
             raise AppError("ADB enhetslistan kunde inte läsas. " + output)
         devices = []
         for line in output.splitlines():
-            if not line.strip() or line.startswith("List of devices"):
+            line = line.strip()
+            if not line or line.startswith(("List of devices", "*", "#", ":")):
                 continue
             parts = line.split()
-            if len(parts) >= 2:
-                devices.append((parts[0], parts[1]))
+            if len(parts) >= 2 and parts[1].lower() in ADB_DEVICE_STATES:
+                devices.append((parts[0], parts[1].lower()))
         return devices
 
     def one_device(self) -> str:
@@ -665,9 +712,12 @@ class Adb:
         authorized = [serial for serial, state in devices if state == "device"]
         if not authorized:
             states = ", ".join(f"{s} ({st})" for s, st in devices) or "inga"
+            hint = (
+                "Aktivera USB-felsökning på telefonen (Inställningar > Utvecklaralternativ) "
+                "och godkänn RSA-prompten, eller använd fastboot-läget i stället."
+            )
             raise AppError(
-                "Ingen auktoriserad ADB-enhet. Kontrollera att USB-felsökning är "
-                f"aktiverad och godkänn datorn på telefonen. Fann: {states}."
+                "Ingen auktoriserad ADB-enhet. " + hint + f" Fann: {states}."
             )
         if len(authorized) > 1:
             raise AppError("Anslut exakt en telefon via ADB. Fler enheter upptäcktes.")
@@ -687,6 +737,28 @@ class Adb:
             else:
                 notify(f"Kunde inte ta bort {path}: {self.error_detail(result)}")
         return removed
+
+    def clear_lock_settings(self, serial: str, notify) -> bool:
+        """Black hat: nollställ pattern-lock-inställningar via sqlite3.
+
+        Inaktiverar ``lock_pattern_autolock`` och
+        ``lockscreen.lockedoutpermanently`` så att mönsterlåset inte låser
+        igen. Best effort: returnerar False om sqlite3 inte kunde köras.
+        """
+        sql = (
+            "update system set value=0 where name='lock_pattern_autolock'; "
+            "update system set value=0 where name='lockscreen.lockedoutpermanently';"
+        )
+        result = self.run([
+            "-s", serial, "shell", "sqlite3",
+            "/data/data/com.android.providers.settings/databases/settings.db",
+            sql,
+        ])
+        if result.returncode:
+            notify(f"Kunde inte uppdatera lock settings: {self.error_detail(result)}")
+            return False
+        notify("Lock Pattern Autolock och Lockedoutpermanently nollställda.")
+        return True
 
     def reboot_recovery(self, serial: str) -> None:
         """Starta om till recovery för fabriksåterställning (WIPE_DATA)."""
@@ -870,6 +942,7 @@ def run_adb_unlock(args: argparse.Namespace) -> int:
         print(f"ADB-enhet: {serial}")
         print("Steg 1: tar bort låsningsfiler (grafiskt lösenord/mönster/PIN).")
         removed = adb.remove_locks(serial, print)
+        adb.clear_lock_settings(serial, print)
         print(f"Borttagna låsfiler: {len(removed)} av {len(ADB_LOCK_FILES)}.")
         print(f"Steg 2: satt automatiskt lösenord {AUTO_PASSWORD} (best effort).")
         adb.run(["-s", serial, "shell", "locksettings", "set-pin", AUTO_PASSWORD])
@@ -1183,6 +1256,9 @@ def run_gui(initial_path: str) -> int:
                 adb = Adb(resolve_adb())
                 serial = adb.one_device()
                 removed = adb.remove_locks(
+                    serial, lambda line: events.put(("log", line))
+                )
+                adb.clear_lock_settings(
                     serial, lambda line: events.put(("log", line))
                 )
                 adb.run(["-s", serial, "shell", "locksettings", "set-pin", AUTO_PASSWORD])

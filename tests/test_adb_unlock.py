@@ -10,6 +10,7 @@ from redmi_partition_reset import (
     AUTO_PASSWORD,
     Adb,
     detect_edl,
+    parse_partition_size,
     run_adb_unlock,
 )
 
@@ -24,6 +25,7 @@ class SimulatedAdb(Adb):
         self.removed_locks = []
         self.rebooted_to = []
         self.set_pins = []
+        self.sqlite_calls = []
         self.testharness_supported = True
 
     def run(self, args, timeout=30):
@@ -43,6 +45,9 @@ class SimulatedAdb(Adb):
                 return subprocess.CompletedProcess(args, 0, "", "")
             if shell[0] == "locksettings":
                 self.set_pins.append(shell[-1])
+                return subprocess.CompletedProcess(args, 0, "", "")
+            if shell[0] == "sqlite3":
+                self.sqlite_calls.append(shell[1:])
                 return subprocess.CompletedProcess(args, 0, "", "")
             if shell[:3] == ["cmd", "testharness", "enable"]:
                 if self.testharness_supported:
@@ -149,6 +154,38 @@ class AdbUnlockTests(unittest.TestCase):
         # Låsen har fortfarande tagits bort innan fabriksåterställningsbekräftelsen.
         self.assertEqual(self.adb.removed_locks, list(ADB_LOCK_FILES))
         self.assertEqual(self.adb.rebooted_to, [])
+
+    def test_parse_partition_size_handles_implicit_hex(self):
+        # Redmi/Qualcomm rapporterar ofta hex UTAN 0x-prefix (implicit hex).
+        self.assertEqual(parse_partition_size("0x4723FBE00"), 0x4723FBE00)
+        self.assertEqual(parse_partition_size("4723FBE00"), 0x4723FBE00)
+        self.assertEqual(parse_partition_size("3321fa800"), 0x3321fa800)
+        # Decimalt och med tusentalsavgränsare/enhetssuffix.
+        self.assertEqual(parse_partition_size("25804648448"), 25804648448)
+        self.assertEqual(parse_partition_size("1,024 B"), 1024)
+        # Obekant format -> None (okänd storlek, avbryter inte).
+        self.assertIsNone(parse_partition_size("not-a-size"))
+        self.assertIsNone(parse_partition_size(""))
+
+    def test_adb_devices_filters_daemon_lines(self):
+        daemon_output = (
+            "* daemon started successfully\n"
+            "List of devices attached\n"
+            "62414ba27d91\tdevice\n"
+            "* (daemon)\n"
+        )
+        with patch.object(self.adb, "run", return_value=subprocess.CompletedProcess(
+            ["devices"], 0, daemon_output, ""
+        )):
+            devices = self.adb.devices()
+        # Daemon-rader ska filtreras bort; bara riktiga enheter återstår.
+        self.assertEqual(devices, [("62414ba27d91", "device")])
+
+    def test_clear_lock_settings_uses_sqlite3(self):
+        result = self.adb.clear_lock_settings("TESTADB123", self.messages.append)
+        self.assertTrue(result)
+        self.assertEqual(len(self.adb.sqlite_calls), 1)
+        self.assertIn("settings.db", self.adb.sqlite_calls[0][0])
 
 
 if __name__ == "__main__":

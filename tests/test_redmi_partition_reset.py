@@ -161,7 +161,8 @@ class ResetTests(unittest.TestCase):
         self.assertEqual(len(self.tool.inspect().warnings), 3)
 
     def test_missing_or_zero_partition_is_rejected(self):
-        for value in (None, "0x0", "not-a-number"):
+        # Saklad storlek (upplåst enhet) och nollstorlek avvisas fortfarande.
+        for value in (None, "0x0"):
             with self.subTest(value=value):
                 if value is None:
                     self.tool.variables.pop("partition-size:metadata", None)
@@ -170,6 +171,23 @@ class ResetTests(unittest.TestCase):
                 with self.assertRaises(AppError):
                     self.tool.inspect()
                 self.assertEqual(self.tool.erases, [])
+
+    def test_implicit_hex_partition_size_is_parsed(self):
+        # Redmi/Qualcomm rapporterar ofta hex utan 0x-prefix (implicit hex).
+        # Värden a-f skiljer sig från decimal; rena siffror tolkas decimalt.
+        self.tool.variables["partition-size:userdata"] = "4723FBE00"
+        self.tool.variables["partition-size:metadata"] = "1A00000"
+        info = self.tool.inspect()
+        sizes = dict(info.sizes)
+        self.assertEqual(sizes["userdata"], 0x4723FBE00)
+        self.assertEqual(sizes["metadata"], 0x1A00000)
+
+    def test_unparseable_partition_size_is_unknown_not_fatal(self):
+        # Obekräftad storlek behandlas som okänd (varning) i stället för att avbryta.
+        self.tool.variables["partition-size:userdata"] = "not-a-number"
+        info = self.tool.inspect()
+        self.assertIsNone(dict(info.sizes)["userdata"])
+        self.assertTrue(any("kunde inte tolkas" in w for w in info.warnings))
 
     def test_slotted_partition_is_rejected(self):
         self.tool.variables["has-slot:metadata"] = "yes"
