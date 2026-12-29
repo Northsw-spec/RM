@@ -15,7 +15,7 @@ class BundledToolsTests(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.tools = self.root / "platform-tools"
         self.tools.mkdir()
-        for name in ("adb", "fastboot"):
+        for name in ("adb", "fastboot", "mke2fs", "make_f2fs"):
             path = self.tools / name
             path.write_text(f"#!/bin/sh\nprintf '%s\\n' '{name} test version'\n")
             path.chmod(0o755)
@@ -42,12 +42,12 @@ class BundledToolsTests(unittest.TestCase):
         with self.assertRaisesRegex(app.AppError, "Okänt"):
             app.resolve_tool("../other")
 
-    def test_version_check_executes_both_tools_without_a_device(self):
+    def test_version_check_executes_all_bundled_tools_without_a_device(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             self.assertEqual(app.check_tools(), 0)
-        self.assertIn("adb test version", output.getvalue())
-        self.assertIn("fastboot test version", output.getvalue())
+        for name in ("adb", "fastboot", "mke2fs", "make_f2fs"):
+            self.assertIn(f"{name} test version", output.getvalue())
 
     def test_version_check_fails_if_a_tool_is_missing(self):
         (self.tools / "adb").unlink()

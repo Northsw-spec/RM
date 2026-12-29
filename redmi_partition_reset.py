@@ -10,6 +10,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -69,6 +70,17 @@ EDL_QUALCOMM_VENDOR = "05c6"
 EDL_QUALCOMM_FIREHOSE = "9008"
 # Det automatiska lösenord som appen hanterar åt användaren.
 AUTO_PASSWORD = "0000"
+# Verktyg som paketets platform-tools-katalog innehåller. fastboot (fs.cpp)
+# söker efter mke2fs, make_f2fs och mke2fs.conf bredvid sin egen executable
+# när en partition ska formateras, så de packs med i paketet.
+BUNDLED_TOOLS = ("adb", "fastboot", "mke2fs", "make_f2fs")
+# Versionsargument som --check-tools använder för varje verktyg.
+TOOL_VERSION_ARGS = {
+    "adb": "version",
+    "fastboot": "--version",
+    "mke2fs": "-V",
+    "make_f2fs": "-V",
+}
 
 
 def parse_partition_size(raw: str) -> int | None:
@@ -98,6 +110,22 @@ def parse_partition_size(raw: str) -> int | None:
         return int(text, base)
     except ValueError:
         return None
+
+
+def write_zero_image(path: Path, size: int, chunk: int = 1 << 20) -> None:
+    """Skriv en nollfylld fil med exakt angiven storlek.
+
+    Används som reserv för partitioner som fastboot nekar erase/format till
+    på låst bootloader: att skriva nollor över userdata och metadata är
+    equivalent med en fabriksåterställning och fungerar även när telefonen
+    nekar andra ändringskommandon (Xiaomi/Redmi tillåter flash även låst).
+    """
+    with open(path, "wb") as handle:
+        written = 0
+        while written < size:
+            block = min(chunk, size - written)
+            handle.write(b"\x00" * block)
+            written += block
 
 
 class AppError(Exception):
@@ -172,7 +200,7 @@ def probe_usb(
 
 def resolve_tool(name: str, override: str = "") -> str:
     """Använd paketets verktyg om ingen sökväg uttryckligen angivits."""
-    if name not in ("adb", "fastboot"):
+    if name not in BUNDLED_TOOLS:
         raise AppError("Okänt Android-verktyg.")
     path = (
         Path(override.strip()).expanduser() if override.strip()
@@ -192,7 +220,7 @@ def resolve_fastboot(value: str = "") -> str:
 def check_tools(fastboot_override: str = "") -> int:
     """Kontrollera verktygens versioner utan att kontakta en telefon."""
     try:
-        for name, argument in (("adb", "version"), ("fastboot", "--version")):
+        for name, argument in TOOL_VERSION_ARGS.items():
             path = resolve_tool(name, fastboot_override if name == "fastboot" else "")
             try:
                 result = subprocess.run(
@@ -659,6 +687,49 @@ class Fastboot:
                     notify(f"Fastboot bekräftade radering av {name}.")
                     break
 
+                # Tvinga radering på låst bootloader: Xiaomi/Redmi tillåter flash
+                # även när bootloadern är låst, så skriv en nollfylld avbild
+                # över partitionen. Det motsvarar en fabriksåterställning och
+                # telefonen bygger ett nytt filsystem vid uppstart.
+                if current.lock_state == "låst" and not success:
+                    size = dict(expected.sizes).get(name)
+                    if size:
+                        notify(
+                            f"Telefonen nekar radering på låst bootloader. "
+                            f"Försöker tvinga raderingen genom att skriva över "
+                            f"{name} med en nollfylld avbild ({size} byte)."
+                        )
+                        descriptor, image_name = tempfile.mkstemp(prefix=f"rm-{name}-", suffix=".img")
+                        os.close(descriptor)
+                        image_path = Path(image_name)
+                        try:
+                            write_zero_image(image_path, size)
+                            result = self.run(
+                                ["-s", expected.serial, "flash", name, str(image_path)],
+                                timeout=600,
+                            )
+                            output = self.output(result)
+                            success = re.search(
+                                rf"Flashing\s+['\"]{re.escape(name)}['\"].*?\bOKAY\b",
+                                output,
+                                re.IGNORECASE | re.DOTALL,
+                            )
+                        finally:
+                            image_path.unlink(missing_ok=True)
+                        if not result.returncode and not FAILURE.search(output) and success:
+                            progress.completed.append(name)
+                            progress.uncertain = None
+                            notify(f"Fastboot skrev över {name} med en nollbild.")
+                            break
+                        notify(
+                            f"Nollbilden av {name} nekades: {self.error_detail(output)}"
+                        )
+                    else:
+                        notify(
+                            f"Telefonens storlek för {name} är okänd, "
+                            "så nollbilden kunde inte användas."
+                        )
+
                 # Bara ett uttryckligt tillfälligt svar från enheten får automatiskt
                 # upprepas. Identitet och status kontrolleras på nytt före varje försök.
                 if (
@@ -671,8 +742,8 @@ class Fastboot:
                     time.sleep(RETRY_DELAYS[attempt])
                     continue
                 hint = (
-                    "Telefonen rapporterar låst bootloader. RM kan inte tvinga telefonen "
-                    "att godkänna raderingen. Försök avlås först (flashing/oem unlock) "
+                    "Telefonen rapporterar låst bootloader och nekade även erase, "
+                    "format och nollbilden. Försök avlås först (flashing/oem unlock) "
                     "eller starta om till EDL/recovery."
                     if current.lock_state == "låst"
                     else self.recovery_hint(current.mode, expected.serial)
