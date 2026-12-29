@@ -112,20 +112,33 @@ def parse_partition_size(raw: str) -> int | None:
         return None
 
 
-def write_zero_image(path: Path, size: int, chunk: int = 1 << 20) -> None:
-    """Skriv en nollfylld fil med exakt angiven storlek.
+def write_zero_image(path: Path, size: int, notify=lambda text: None) -> None:
+    """Skapa en nollfylld fil med exakt angiven storlek.
 
     Används som reserv för partitioner som fastboot nekar erase/format till
     på låst bootloader: att skriva nollor över userdata och metadata är
     equivalent med en fabriksåterställning och fungerar även när telefonen
     nekar andra ändringskommandon (Xiaomi/Redmi tillåter flash även låst).
+
+    Foten görs som ett glemsparfile (sparse): filen reserveras direkt utan
+    att fyllas på disket och lämnas läsas av fastboot som rena nollor. Det
+    gör att stora userdata-partitioner (100+ GB) inte tvingar lång disk-
+    skrivning före flashningen; istället flödar nollorna över USB.
     """
-    with open(path, "wb") as handle:
-        written = 0
-        while written < size:
-            block = min(chunk, size - written)
-            handle.write(b"\x00" * block)
-            written += block
+    try:
+        with open(path, "w+b") as handle:
+            handle.truncate(size)
+    except OSError as exc:
+        # Fallback: skriv nollor blockvis om filsystemet inte stödjer sparse.
+        path.unlink(missing_ok=True)
+        with open(path, "wb") as handle:
+            written = 0
+            chunk = 1 << 20
+            while written < size:
+                block = min(chunk, size - written)
+                notify(f"Nollfyllning: {written / 1048576} av {size / 1048576} MiB skrivna …")
+                handle.write(b"\x00" * block)
+                written += block
 
 
 class AppError(Exception):
@@ -703,10 +716,10 @@ class Fastboot:
                         os.close(descriptor)
                         image_path = Path(image_name)
                         try:
-                            write_zero_image(image_path, size)
+                            write_zero_image(image_path, size, notify)
                             result = self.run(
                                 ["-s", expected.serial, "flash", name, str(image_path)],
-                                timeout=600,
+                                timeout=3600,
                             )
                             output = self.output(result)
                             success = re.search(
