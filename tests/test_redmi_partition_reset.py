@@ -1,7 +1,10 @@
 import subprocess
 import unittest
 
-from redmi_partition_reset import AppError, Fastboot, PARTITIONS
+from redmi_partition_reset import (
+    AppError, Fastboot, PARTITIONS, parse_partition_size,
+)
+from pathlib import Path
 
 
 class SimulatedFastboot(Fastboot):
@@ -21,6 +24,8 @@ class SimulatedFastboot(Fastboot):
         }
         self.calls = []
         self.erase_results = {}
+        self.flash_results = {}
+        self.flashes = []
         self.after_erase = None
         self.reported_ability = None
         self.oem_unlock = True
@@ -73,6 +78,20 @@ class SimulatedFastboot(Fastboot):
             ["flashing", "unlock_critical"],
         ):
             return self.unlock_result(args, args[-2])
+        if args[2] == "flash" and args[3] in PARTITIONS:
+            name = args[3]
+            path = Path(args[4])
+            self.flashes.append((name, path.stat().st_size if path.exists() else -1))
+            expected_size = parse_partition_size(self.variables.get(f"partition-size:{name}", "0"))
+            if not path.exists() or path.stat().st_size != expected_size:
+                return subprocess.CompletedProcess(
+                    args, 1, "", "FAILED (remote: 'image size mismatch')"
+                )
+            if self.flash_results.get(name):
+                return self.flash_results[name]
+            return subprocess.CompletedProcess(
+                args, 0, f"Flashing '{name}' OKAY [ 0.1s]", ""
+            )
         if args[2:] == ["reboot", "recovery"]:
             self.fallback_calls.append("reboot recovery")
             if not self.reboot_recovery_ok:
@@ -176,6 +195,67 @@ class ResetTests(unittest.TestCase):
             ],
         )
 
+    def test_locked_bootloader_forces_erase_via_zero_image(self):
+        # Låst bootloader nekar erase/format; då tvings raderingen fram med
+        # en nollfylld avbild som flashas över partitionen.
+        self.tool.variables["unlocked"] = "no"
+        self.tool.variables["partition-size:userdata"] = "0x800000"
+        self.tool.variables["partition-size:metadata"] = "0x400000"
+        for name in PARTITIONS:
+            self.tool.erase_results[("erase", name)] = subprocess.CompletedProcess(
+                [], 1, "", "FAILED (remote: 'not allowed in locked state')"
+            )
+            self.tool.erase_results[("format", name)] = subprocess.CompletedProcess(
+                [], 1, "", "fastboot: error: Cannot generate image"
+            )
+            self.tool.erase_results[("format:ext4", name)] = subprocess.CompletedProcess(
+                [], 1, "", "fastboot: error: Cannot generate image"
+            )
+            self.tool.erase_results[("format:f2fs", name)] = subprocess.CompletedProcess(
+                [], 1, "", "fastboot: error: Cannot generate image"
+            )
+        info = self.tool.inspect()
+        self.assertEqual(info.lock_state, "låst")
+        self.tool.erase(info, self.messages.append)
+        self.assertEqual(
+            self.tool.flashes,
+            [("userdata", 0x800000), ("metadata", 0x400000)],
+        )
+        self.assertTrue(any(f"skrev över userdata med en nollbild" in line for line in self.messages))
+
+    def test_zero_image_is_not_reused_when_size_is_unknown(self):
+        # Utan känd partitionsstorlek kan ingen nollbild skrivas.
+        self.tool.variables["unlocked"] = "no"
+        self.tool.variables["partition-size:userdata"] = "okänt format?"
+        for command in ("erase", "format", "format:ext4", "format:f2fs"):
+            self.tool.erase_results[(command, "userdata")] = subprocess.CompletedProcess(
+                [], 1, "", "FAILED (remote: 'not allowed in locked state')"
+            )
+        info = self.tool.inspect()
+        with self.assertRaises(AppError):
+            self.tool.erase(info, self.messages.append)
+        self.assertEqual(self.tool.flashes, [])
+
+    def test_zero_image_rejection_reports_device_answer(self):
+        self.tool.variables["unlocked"] = "no"
+        self.tool.variables["partition-size:userdata"] = "0x800000"
+        for command in ("erase", "format", "format:ext4", "format:f2fs"):
+            self.tool.erase_results[(command, "userdata")] = subprocess.CompletedProcess(
+                [], 1, "", "FAILED (remote: 'not allowed in locked state')"
+            )
+        self.tool.flash_results["userdata"] = subprocess.CompletedProcess(
+            [], 1, "", "FAILED (remote: 'partition not allowed')"
+        )
+        info = self.tool.inspect()
+        with self.assertRaises(AppError) as caught:
+            self.tool.erase(info, self.messages.append)
+        self.assertIn("partition not allowed", str(caught.exception))
+
+    def test_unlocked_device_never_flashes_zero_image(self):
+        info = self.tool.inspect()
+        self.tool.erase(info, self.messages.append)
+        self.assertEqual(self.tool.flashes, [])
+
     def test_requires_exactly_one_device(self):
         for serials in ([], ["TEST123", "OTHER"]):
             with self.subTest(serials=serials):
@@ -193,13 +273,21 @@ class ResetTests(unittest.TestCase):
         self.assertEqual([call[3] for call in self.tool.erases], list(PARTITIONS))
 
     def test_locked_bootloader_denial_is_reported_without_forcing(self):
+        # Nytt beteende: erase nekas på låst bootloader, men nollbilden nekas
+        # också; då rapporteras nekandet utan att tvinga fram radering.
         self.tool.variables["unlocked"] = "no"
-        self.tool.erase_results["userdata"] = subprocess.CompletedProcess(
-            [], 1, "", "FAILED (remote: 'Erase is not allowed in lock state')"
+        self.tool.variables["partition-size:userdata"] = "0x800000"
+        for command in ("erase", "format", "format:ext4", "format:f2fs"):
+            self.tool.erase_results[(command, "userdata")] = subprocess.CompletedProcess(
+                [], 1, "", "FAILED (remote: 'Erase is not allowed in lock state')"
+            )
+        self.tool.flash_results["userdata"] = subprocess.CompletedProcess(
+            [], 1, "", "FAILED (remote: 'partition not allowed')"
         )
         with self.assertRaisesRegex(AppError, "låst bootloader"):
             self.tool.erase(self.tool.inspect(), self.messages.append)
         self.assertEqual(len(self.tool.erases), 1)
+        self.assertEqual(len(self.tool.flashes), 1)
 
     def test_lock_state_change_stops_before_erase(self):
         self.tool.variables["unlocked"] = "no"
@@ -350,10 +438,15 @@ class ResetTests(unittest.TestCase):
             self.tool.recovery_fallback("TEST123", self.messages.append)
 
     def test_erase_denial_then_recovery_fallback(self):
-        # Speglar GUI/CLI-flödet: när erase nekas erbjuds reservåterställning.
+        # Speglar GUI/CLI-flödet: när erase och nollbilden nekas erbjuds reservåterställning.
         self.tool.variables["unlocked"] = "no"
-        self.tool.erase_results["userdata"] = subprocess.CompletedProcess(
-            [], 1, "", "FAILED (remote: 'Erase is not allowed in lock state')"
+        self.tool.variables["partition-size:userdata"] = "0x800000"
+        for command in ("erase", "format", "format:ext4", "format:f2fs"):
+            self.tool.erase_results[(command, "userdata")] = subprocess.CompletedProcess(
+                [], 1, "", "FAILED (remote: 'Erase is not allowed in lock state')"
+            )
+        self.tool.flash_results["userdata"] = subprocess.CompletedProcess(
+            [], 1, "", "FAILED (remote: 'partition not allowed')"
         )
         info = self.tool.inspect()
         with self.assertRaises(AppError):
