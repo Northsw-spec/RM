@@ -20,6 +20,13 @@ TOOLS = ("adb", "fastboot", "mke2fs", "make_f2fs")
 # Alternativa binärnamn vissa paket använder; verktyget packas ändå under
 # sitt RM-namn så fastboot hittar det. t.ex. ger f2fs-tools mkfs.f2fs.
 TOOL_ALIASES = {"make_f2fs": ("mkfs.f2fs",)}
+# fastboot (fs.cpp) sätter MKE2FS_CONFIG till mke2fs.conf bredvid sin egen
+# executable när en partition formateras med ext4. Debians e2fsprogs
+# installerar /etc/mke2fs.conf; om det saknas packas en minimal standard.
+MKE2FS_CONF = Path("/etc/mke2fs.conf")
+MKE2FS_CONF_FALLBACK = """[defaults]
+block_size = 4096
+"""
 
 
 def command(args, *, cwd=None):
@@ -66,12 +73,13 @@ def tool_metadata(name):
         raise ValueError(f"{name} saknas i byggmiljön.")
     owner = command(["dpkg-query", "-S", str(binary)]).split(":", 1)[0].strip()
     version = command(["dpkg-query", "-W", "-f=${Version}", owner]).strip()
+    source_pkg = command(["dpkg-query", "-W", "-f=${source:Package}", owner]).strip() or owner
     copyright_file = Path("/usr/share/doc") / owner / "copyright"
     if not copyright_file.is_file():
         copyright_file = Path("/usr/share/doc") / name / "copyright"
     if not copyright_file.is_file():
         raise ValueError(f"{name} eller dess licensinformation saknas.")
-    return binary, copyright_file, version
+    return binary, copyright_file, version, source_pkg
 
 
 def build(output_dir):
@@ -110,19 +118,23 @@ Description: Debian app for Android partition reset
         doc_dir = stage / "usr/share/doc" / PACKAGE
         doc_dir.mkdir(parents=True)
         source_lines = []
-        for name, (binary, notice, version) in tools.items():
+        for name, (binary, notice, version, source_pkg) in tools.items():
             shutil.copyfile(binary, platform_dir / name)
             (platform_dir / name).chmod(0o755)
             shutil.copyfile(notice, doc_dir / f"copyright-{name}")
             deb_version = quote(version.split(":", 1)[-1], safe="+~.-")
             source_lines.append(
-                f"{name}: android-platform-tools {version}\n"
-                f"https://sources.debian.org/src/android-platform-tools/{deb_version}/\n"
+                f"{name}: {source_pkg} {version}\n"
+                f"https://sources.debian.org/src/{source_pkg}/{deb_version}/\n"
             )
         apache = Path("/usr/share/common-licenses/Apache-2.0")
         if apache.is_file():
             shutil.copyfile(apache, doc_dir / "Apache-2.0")
         write_file(doc_dir / "platform-tools-sources", "\n".join(source_lines))
+        if MKE2FS_CONF.is_file():
+            shutil.copyfile(MKE2FS_CONF, platform_dir / "mke2fs.conf")
+        else:
+            write_file(platform_dir / "mke2fs.conf", MKE2FS_CONF_FALLBACK)
         write_file(stage / "usr/bin" / PACKAGE, f"""#!/bin/sh
 exec /usr/bin/python3 /usr/lib/{PACKAGE}/redmi_partition_reset.py "$@"
 """, 0o755)
@@ -140,13 +152,14 @@ Section: utils
 Priority: optional
 Architecture: {arch}
 Maintainer: {MAINTAINER}
-Depends: python3 (>= 3.10), python3-tk, android-udev-rules, {dependencies}
+Depends: python3 (>= 3.10), python3-tk, android-udev-rules, e2fsprogs, f2fs-tools, {dependencies}
 Description: Grafiskt verktyg för Android-partitioner
  Raderar userdata och metadata efter kontroll och bekräftelse.
  Begär standardupplåsning med reservkommando för låsta bootloaders.
  Black hat-avlåsning via ADB: ta bort lås, fabriksåterställ, EDL.
  Automatisk reservåterställning via recovery/EDL när fastboot nekas.
- Innehåller Debians adb, fastboot, mke2fs och make_f2fs.
+ Innehåller Debians adb, fastboot, mke2fs och make_f2fs
+ samt mke2fs.conf så fastboot format fungerar direkt.
 """)
         # dpkg-deb kräver katalogrättigheter från 0755 oberoende av umask.
         for directory in [stage, *stage.rglob("*")]:

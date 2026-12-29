@@ -45,10 +45,18 @@ class PackageTests(unittest.TestCase):
                     return "x86_64-linux-gnu"
                 if args[0] == "dpkg-shlibdeps":
                     return "shlibs:Depends=libc6 (>= 2.38)"
+                if args == ["dpkg-query", "-W", "-f=${source:Package}", "e2fsprogs"]:
+                    return "e2fsprogs"
                 raise AssertionError(args)
 
             def fake_metadata(name):
-                return root / name, notice, "1:34.0.5-12"
+                source = {
+                    "adb": "android-platform-tools",
+                    "fastboot": "android-platform-tools",
+                    "mke2fs": "e2fsprogs",
+                    "make_f2fs": "f2fs-tools",
+                }[name]
+                return root / name, notice, "1:34.0.5-12", source
 
             with (
                 patch.object(builder.platform, "freedesktop_os_release", return_value={"ID": "debian", "VERSION_ID": "13"}),
